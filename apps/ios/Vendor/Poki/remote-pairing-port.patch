@@ -1,0 +1,45 @@
+--- a/native/launcher/src/remote.rs
++++ b/native/launcher/src/remote.rs
+@@ -16,12 +16,21 @@
+     fmt,
+     net::{IpAddr, SocketAddr},
+     path::Path,
++    sync::atomic::{AtomicU16, Ordering},
+     time::{Duration, Instant},
+ };
+ use tokio::net::TcpStream;
+ 
+-/// The port iOS serves `_remotepairing._tcp` on.
++/// Default for clients that do not discover this device’s pairing service.
+ pub const REMOTE_PAIRING_PORT: u16 = 49152;
++// All native clients in OneFlow connect to the same device. Existing connections keep their port.
++static PAIRING_PORT: AtomicU16 = AtomicU16::new(REMOTE_PAIRING_PORT);
++
++#[unsafe(no_mangle)]
++pub extern "C" fn poki_set_remote_pairing_port(port: u16) {
++    PAIRING_PORT.store(port, Ordering::Relaxed);
++}
++
+ /// The optional plist key that records the host name used when the RPPairing file was made.
+ pub const SENDING_HOST_KEY: &str = "sending_host";
+ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+@@ -147,7 +156,7 @@
+     sending_host: &str,
+     trace: impl Fn(&str),
+ ) -> Result<(AdapterHandle, RsdHandshake, Control), RemoteError> {
+-    let addr = SocketAddr::new(host, REMOTE_PAIRING_PORT);
++    let addr = SocketAddr::new(host, PAIRING_PORT.load(Ordering::Relaxed));
+     trace("remote pairing connect");
+     let stream = connect_tcp(addr).await?;
+     let mut control = RemotePairingClient::new(RpPairingSocket::new(stream), sending_host);
+--- a/native/launcher/Cargo.toml
++++ b/native/launcher/Cargo.toml
+@@ -7,7 +7,7 @@
+ description = "Gets the WebDriverAgent runner up on the phone it runs on, and keeps it up (PokiLauncher)."
+ 
+ [lib]
+-name = "poki_launcher"
++name = "oneflow_poki_launcher"
+ crate-type = ["staticlib", "rlib"]
+ 
+ [dependencies]

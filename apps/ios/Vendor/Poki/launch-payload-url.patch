@@ -1,0 +1,117 @@
+--- a/native/bridge/src/apps.rs	2026-11-12 01:54:04
++++ b/native/bridge/src/apps.rs	2026-12-04 23:08:27
+@@ -23,6 +23,77 @@
+     pub environment: BTreeMap<String, String>,
+     #[serde(default)]
+     pub terminate_existing: bool,
++    /// OneFlow: a link the app opens as it comes up (CoreDevice's LaunchOptions.payloadURL, devicectl's
++    /// --payload-url). The app in front need not be the one asking, unlike UIApplication.open.
++    #[serde(default)]
++    pub payload_url: Option<String>,
++}
++
++/// The app service with the launch request built here, for the one field idevice's launch_application leaves out.
++struct LinkLaunch(idevice::core_device::CoreDeviceServiceClient<Box<dyn idevice::ReadWrite>>);
++
++impl RsdService for LinkLaunch {
++    fn rsd_service_name() -> std::borrow::Cow<'static, str> {
++        "com.apple.coredevice.appservice".into()
++    }
++
++    async fn from_stream(stream: Box<dyn idevice::ReadWrite>) -> std::result::Result<Self, idevice::IdeviceError> {
++        Ok(Self(idevice::core_device::CoreDeviceServiceClient::new(stream).await?))
++    }
++}
++
++async fn launch_with_link(
++    adapter: &mut AdapterHandle,
++    rsd: &mut RsdHandshake,
++    bundle_id: &str,
++    url: &str,
++    terminate_existing: bool,
++) -> Result<Value> {
++    let mut service = LinkLaunch::connect_rsd(adapter, rsd).await.map_err(not_sent_error)?;
++    let mut specifier = plist::Dictionary::new();
++    specifier.insert("_0".into(), bundle_id.into());
++    let mut application = plist::Dictionary::new();
++    application.insert("bundleIdentifier".into(), specifier.into());
++    let mut link = plist::Dictionary::new();
++    link.insert("relative".into(), url.into());
++    let mut user = plist::Dictionary::new();
++    user.insert("active".into(), true.into());
++    let mut platform = Vec::new();
++    plist::to_writer_xml(&mut platform, &plist::Dictionary::new()).map_err(|e| e.to_string())?;
++    let mut options = plist::Dictionary::new();
++    options.insert("arguments".into(), plist::Value::Array(vec![]));
++    options.insert("environmentVariables".into(), plist::Dictionary::new().into());
++    options.insert("standardIOUsesPseudoterminals".into(), true.into());
++    options.insert("startStopped".into(), false.into());
++    options.insert("terminateExisting".into(), terminate_existing.into());
++    options.insert("user".into(), user.into());
++    options.insert("platformSpecificOptions".into(), plist::Value::Data(platform));
++    options.insert("payloadURL".into(), link.into());
++    let mut input = plist::Dictionary::new();
++    input.insert("applicationSpecifier".into(), application.into());
++    input.insert("options".into(), options.into());
++    input.insert("standardIOIdentifiers".into(), plist::Dictionary::new().into());
++    let reply = match service.0.invoke_with_plist("com.apple.coredevice.feature.launchapplication", input).await {
++        Ok(reply) => reply,
++        Err(error) => {
++            return Ok(
++                json!({"isError":true,"outcome":"unknown","foreground_verified":false,"bundle_id":bundle_id,"error":error.to_string()}),
++            );
++        }
++    };
++    let pid = reply
++        .as_dictionary()
++        .and_then(|r| r.get("processToken"))
++        .and_then(|t| t.as_dictionary())
++        .and_then(|t| t.get("processIdentifier"))
++        .and_then(|p| p.as_unsigned_integer().or_else(|| p.as_signed_integer().map(|v| v as u64)))
++        .unwrap_or(0);
++    if pid == 0 {
++        return Ok(
++            json!({"isError":true,"outcome":"unknown","foreground_verified":false,"bundle_id":bundle_id,"error":"Launch service returned no process."}),
++        );
++    }
++    Ok(json!({"bundle_id":bundle_id,"pid":pid,"launched":true,"url":url,"transport":"paired-device-app-service"}))
+ }
+ impl LaunchRequest {
+     pub fn validate(&self) -> Result<()> {
+@@ -69,6 +140,9 @@
+     let mut service = AppServiceClient::connect_rsd(adapter, rsd)
+         .await
+         .map_err(not_sent_error)?;
++    if let (Some(bundle_id), Some(url)) = (&request.bundle_id, &request.payload_url) {
++        return launch_with_link(adapter, rsd, bundle_id, url, request.terminate_existing).await;
++    }
+     let (bundle_id, name) = if let Some(bundle_id) = request.bundle_id {
+         (bundle_id.clone(), bundle_id)
+     } else {
+--- a/native/launcher/src/native_services.rs	2026-11-12 01:54:04
++++ b/native/launcher/src/native_services.rs	2026-12-04 23:09:31
+@@ -151,6 +151,8 @@
+         bundle_id: String,
+         #[serde(default)]
+         terminate_existing: bool,
++        #[serde(default)]
++        payload_url: Option<String>,
+     },
+     TerminateApp {
+         bundle_id: String,
+@@ -389,6 +391,7 @@
+             Request::LaunchApp {
+                 bundle_id,
+                 terminate_existing,
++                payload_url,
+             } => {
+                 apps::launch(
+                     &mut self.device.adapter,
+@@ -399,6 +402,7 @@
+                         arguments: vec![],
+                         environment: Default::default(),
+                         terminate_existing,
++                        payload_url,
+                     },
+                 )
+                 .await

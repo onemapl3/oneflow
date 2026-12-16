@@ -1,0 +1,272 @@
+# XcodeGen spec. Generate the Xcode project with: xcodegen generate
+name: PubFlow
+options:
+  bundleIdPrefix: org.example
+  deploymentTarget:
+    iOS: "26.1"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.3.2"
+    CURRENT_PROJECT_VERSION: "89"
+    PUBFLOW_BUNDLE_ID: org.example.oneflow
+    # Poki's launcher header (Vendor/Poki/include): the app's bridging header includes it, and the unit tests that
+    # import the app read that bridging header too, so every target can find it.
+    HEADER_SEARCH_PATHS: $(PROJECT_DIR)/Vendor/Poki/include
+packages:
+  PiSwiftLogin:
+    path: Vendor/PiSwiftLogin
+  PokiCore:
+    path: Vendor/Poki/PokiCore
+  PokiLoopback:
+    path: Vendor/Poki/PokiLoopback
+  # PiSwift (xibbon/PiSwift, MIT): the publishing agent's model loop (PiSwiftAgent) and its providers (PiSwiftAI), at
+  # the revision Poki's app pins. PubFlow/Agent runs it with tools handed in: PokiCore's on iPhone and iPad, a browser's
+  # on the Mac.
+  PiSwift:
+    url: https://github.com/xibbon/PiSwift.git
+    revision: f8696524cf41ca0a7f42f5b230eafa443daececd
+targets:
+  PubFlow:
+    type: application
+    platform: iOS
+    sources:
+      - path: PubFlow
+        excludes:
+          - "**/README.md"
+          - "Secrets/**"
+      - path: ../../ops/mac-publisher/ego/control.mjs
+        buildPhase: resources
+      - path: Vendor/Poki/App
+    dependencies:
+      # The loopback VPN is for iPhone and iPad; Mac Catalyst cannot embed an iOS app extension.
+      - target: PubFlowTunnel
+        platformFilter: iOS
+      - package: PokiCore
+      - package: PiSwiftLogin
+      - package: PiSwift
+        product: PiSwiftAgent
+      - package: PiSwift
+        product: PiSwiftAI
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    # The Mac 发布机's web tool (PubFlow/MacPublisher): agent-browser, carried inside the app next to its executable and
+    # signed with it. iPhone and iPad builds skip this.
+    postBuildScripts:
+      - name: Bundle agent-browser
+        basedOnDependencyAnalysis: false
+        script: |
+          [ "$PLATFORM_NAME" = macosx ] || exit 0
+          bin=$("$PROJECT_DIR/scripts/agent-browser-fetch.sh" | tail -1)
+          out="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH"
+          cp -f "$bin" "$out/agent-browser"
+          cp -f "$(dirname "$bin")/LICENSE" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/agent-browser-LICENSE"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$out/agent-browser"
+          # The login import tool (ops/mac-publisher/logins): built from this repo, signed with the app's team so the
+          # Keychain's 「始终允许」 holds across updates.
+          logins=$("$PROJECT_DIR/scripts/oneflow-logins-build.sh" | tail -1)
+          cp -f "$logins" "$out/oneflow-logins"
+          codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "$out/oneflow-logins"
+    entitlements:
+      path: PubFlow.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.developer.icloud-container-identifiers: [iCloud.org.example.oneflow]
+        com.apple.developer.icloud-services: [CloudKit]
+        aps-environment: development
+    info:
+      path: PubFlow-Info.plist
+      properties:
+        # The version stays the build settings' (XcodeGen would write 1.0 / 1 here otherwise).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleURLName: org.example.oneflow.pair
+            CFBundleURLSchemes: [oneflow]
+        NSLocalNetworkUsageDescription: OneFlow 需要查找同一 Wi-Fi 网络中的发布机并向其传输发布内容；作为发布机时，用于接收已配对手机交来的发布稿。
+        # Also Poki's on-device pairing (设置 › 开发者模式 finds this device's own pairing host) and remote pairing.
+        NSBonjourServices: [_oneflow._tcp, _remotepairing-pairable-host._tcp, _remotepairing._tcp]
+        # A 发布机 keeps running while 设置, WeChat or 小红书 is in front (Device/KeepAlive.swift: silent audio).
+        # remote-notification: iCloud 同步's silent pushes (a job waiting in iCloud wakes a 发布机).
+        UIBackgroundModes: [audio, remote-notification]
+        # 当发布机's checklist: whether WeChat and 小红书 are installed.
+        LSApplicationQueriesSchemes: [weixin, xhsdiscover, shadowrocket, surge, quantumult-x, stash, loon, clash]
+        # Simplified Chinese: the system's own panels and menus (file panel, File/Edit/View) speak the language the app lists.
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans, en]
+        CFBundleName: OneFlow
+        # Photos and folders opened with OneFlow on the Mac (dragged onto its icon, 打开方式): taken by reference.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 照片和文件夹
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.image, public.movie, public.folder]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PUBFLOW_BUNDLE_ID)
+        PRODUCT_NAME: PubFlow
+        POKI_DIR: $(HOME)/Projects/.deps/poki-native
+        SWIFT_OBJC_BRIDGING_HEADER: PubFlow/PubFlow-Bridging-Header.h
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": $(POKI_DIR)/native/launcher/target/aarch64-apple-ios/release
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(POKI_DIR)/native/launcher/target/aarch64-apple-ios-sim/release
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": PubFlowMac.entitlements
+        "ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY[sdk=macosx*]": YES
+        # Mac Catalyst has no launcher library: PubFlow/Device/PokiStubMac.c stands in for its C ABI there.
+        "OTHER_LDFLAGS[sdk=iphoneos*]": [-loneflow_poki_launcher, -lc++, -liconv]
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]": [-loneflow_poki_launcher, -lc++, -liconv]
+        "OTHER_LDFLAGS[sdk=macosx*]": [-lc++, -liconv]
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: OneFlow
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: OneFlow 读取相册里的照片，用来选片、加边框和排合集。
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: OneFlow 把拼图和发朋友圈用的图存回相册。
+        INFOPLIST_KEY_NSCameraUsageDescription: OneFlow 用相机扫发布机上的配对二维码。
+        INFOPLIST_KEY_UIStatusBarStyle: UIStatusBarStyleLightContent
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: YES
+        # The Mac version runs from macOS 15 (iOS 18 is Mac Catalyst 15), so Macs not yet on 26 can use it; iPhone and iPad
+        # stay at 26.1. Code that needs 26 checks `#available(iOS 26, *)` and falls back to the older look.
+        "IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]": "18.0"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        # Test builds keep 试运行 and the like (`Build.testing`); Release, the package people install, has none of it. A
+        # Release-like test package adds it: SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) PUBFLOW_TESTING'.
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) DEBUG PUBFLOW_TESTING
+  # OneFlow 本机回环: the packet tunnel that loops 10.7.0.1 back to this device (after Poki's PokiTunnel).
+  PubFlowTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PubFlowTunnel
+    dependencies:
+      - package: PokiLoopback
+    entitlements:
+      path: PubFlowTunnel/PubFlowTunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    info:
+      path: PubFlowTunnel/Info.plist
+      properties:
+        CFBundleDisplayName: OneFlow 本机回环
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PUBFLOW_BUNDLE_ID).tunnel
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+  PubFlowVideoTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PubFlowVideoTests
+    dependencies:
+      - target: PubFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PubFlow.app/PubFlow
+        BUNDLE_LOADER: $(TEST_HOST)
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.videotests
+        CODE_SIGN_STYLE: Automatic
+  PubFlowStyleTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PubFlowStyleTests
+    dependencies:
+      - target: PubFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PubFlow.app/PubFlow
+        BUNDLE_LOADER: $(TEST_HOST)
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.styletests
+        CODE_SIGN_STYLE: Automatic
+  PubFlowPairTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PubFlowPairTests
+    dependencies:
+      - target: PubFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PubFlow.app/PubFlow
+        BUNDLE_LOADER: $(TEST_HOST)
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.pairtests
+        CODE_SIGN_STYLE: Automatic
+  PubFlowEditTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PubFlowEditTests
+    dependencies:
+      - target: PubFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PubFlow.app/PubFlow
+        BUNDLE_LOADER: $(TEST_HOST)
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.edittests
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  PubFlow:
+    build:
+      targets:
+        PubFlow: all
+    run:
+      config: Debug
+  # The music video composer, checked on a simulator: xcodebuild test -scheme PubFlowVideo ...
+  PubFlowVideo:
+    build:
+      targets:
+        PubFlow: all
+        PubFlowVideoTests: [test]
+    test:
+      config: Debug
+      targets:
+        - PubFlowVideoTests
+  # Collection styles (frame templates), checked on a simulator: xcodebuild test -scheme PubFlowStyle ...
+  PubFlowStyle:
+    build:
+      targets:
+        PubFlow: all
+        PubFlowStyleTests: [test]
+    test:
+      config: Debug
+      targets:
+        - PubFlowStyleTests
+  # Pairing with a 发布机 (codes, links, tokens, which records go where): xcodebuild test -scheme PubFlowPair ...
+  PubFlowPair:
+    build:
+      targets:
+        PubFlow: all
+        PubFlowPairTests: [test]
+    test:
+      config: Debug
+      targets:
+        - PubFlowPairTests
+  # The photo editor's pipeline and model: xcodebuild test -scheme PubFlowEdit ...
+  PubFlowEdit:
+    build:
+      targets:
+        PubFlow: all
+        PubFlowEditTests: [test]
+    test:
+      config: Debug
+      targets:
+        - PubFlowEditTests

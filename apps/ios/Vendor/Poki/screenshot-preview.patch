@@ -1,0 +1,46 @@
+--- a/native/launcher/src/native_services.rs
++++ b/native/launcher/src/native_services.rs
+@@ -84,6 +84,7 @@
+         include_offscreen: bool,
+     },
+     Screenshot,
++    ScreenshotPreview,
+     Tap {
+         x: u16,
+         y: u16,
+@@ -307,6 +308,7 @@
+             .map(|milliseconds| Duration::from_millis(milliseconds.saturating_add(10_000)))
+             .unwrap_or_else(|| match self {
+                 Self::AxTree { .. } | Self::Screenshot => Duration::from_secs(15),
++                Self::ScreenshotPreview => Duration::from_secs(45),
+                 Self::WarmInput | Self::Hold => Duration::from_secs(25),
+                 Self::Reset => Duration::from_secs(2),
+                 _ => Duration::from_secs(30),
+@@ -375,6 +377,27 @@
+                 if first.is_ok() { return first; }
+                 tokio::time::sleep(Duration::from_millis(200)).await;
+                 ax::read_tree(&mut self.device.adapter, &self.device.rsd, include_offscreen).await
++            }
++            Request::ScreenshotPreview => {
++                use idevice::core_device::{ImageFormat, ScreenCaptureServiceClient};
++                let jpeg = async {
++                    let mut client = ScreenCaptureServiceClient::connect_rsd(
++                        &mut self.device.adapter, &mut self.device.rsd,
++                    ).await?;
++                    client.take_screenshot(None, ImageFormat::Jpeg).await
++                }.await;
++                let bytes = match jpeg {
++                    Ok(image) => image,
++                    Err(jpeg_error) => {
++                        let mut dvt = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(
++                            &mut self.device.adapter, &mut self.device.rsd,
++                        ).await?;
++                        dvt.read_message(0).await?;
++                        let mut reader = idevice::dvt::screenshot::ScreenshotClient::new(&mut dvt).await?;
++                        reader.take_screenshot().await.map_err(|e| format!("JPEG: {jpeg_error}; PNG: {e}"))?
++                    }
++                };
++                Ok(json!({"base64": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+             }
+             Request::Screenshot => {
+                 let mut dvt = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(

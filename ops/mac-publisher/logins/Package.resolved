@@ -1,0 +1,14 @@
+{
+  "originHash" : "4c97b1a2afe6bb1221be061adb142cc93530726943a8df7ea73dd1adbf641c9d",
+  "pins" : [
+    {
+      "identity" : "sweetcookiekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/steipete/SweetCookieKit.git",
+      "state" : {
+        "revision" : "10d08f07a24621cb3534a227d501685e29705c2a"
+      }
+    }
+  ],
+  "version" : 3
+}

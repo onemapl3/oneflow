@@ -175,7 +175,10 @@ import Foundation
             guard RelayWork.validID(id), id == dir.lastPathComponent,
                   item.publisher == identity.publisher, item.relay == identity.relay else { continue }
             if item.phase == .settled { try fm.removeItem(at: dir); continue }
-            if item.phase == .running {
+            if let refusal = item.manifest.refusal {
+                item.finishRemaining("failed", refusal.message)
+                try item.save()
+            } else if item.phase == .running {
                 item.finishRemaining("needs_user", "发布机上次运行中断，请核对平台上的结果")
                 try item.save()
             }
@@ -218,7 +221,7 @@ import Foundation
         } catch is CancellationError {
             return  // switched off while taking the files: they stay half taken and are taken again when it is on
         } catch let failure as HostFailure where [400, 404, 410].contains(failure.status) {
-            item.finishRemaining("failed", "准备素材失败：\(failure.message)")
+            item.finishRemaining("failed", item.manifest.refusal?.message ?? "准备素材失败：\(failure.message)")
         } catch let error as CocoaError {
             item.finishRemaining("failed", "无法在 \(Dev.model) 上保存素材：\(error.localizedDescription)")
         }

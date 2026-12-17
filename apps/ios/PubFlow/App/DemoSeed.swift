@@ -33,6 +33,13 @@ enum DemoSeed {
     }
 
     static func `is`(_ name: String) -> Bool { enabled && route == name }
+
+    static var previewViewport: CGSize? {
+        guard enabled, args.contains("-pfPreviewFolder"), let index = args.firstIndex(of: "-pfPreviewViewport"),
+              index + 2 < args.count, let width = Int(args[index + 1]), let height = Int(args[index + 2]),
+              width > 0, height > 0 else { return nil }
+        return CGSize(width: width, height: height)
+    }
     /// `-pfFakeLive`: every demo photo counts as a Live Photo (the generated ones are stills), for the Live controls.
     static var fakeLive: Bool { enabled && args.contains("-pfFakeLive") }
     /// `-pfLiveSlow`: a Live preview's frames drawn about as slowly as on a phone (50 ms each), to see playing while the
@@ -136,7 +143,12 @@ enum DemoSeed {
             for old in store.projects { store.deleteProject(old.id) }
             let scanned = PhotoFiles.scanPictures(in: [folder])
             let items = PhotoFiles.shared.addScanned(scanned, roots: [folder])
-            if !items.isEmpty { _ = store.createProject(name: projectName, items: items) }
+            if !items.isEmpty {
+                // As an import does: sizes, dates and video lengths are read in after a big batch.
+                let pid = store.createProject(name: projectName, items: items)
+                let unread = items.filter { $0.w == 0 || $0.h == 0 }.map(\.id)
+                if !unread.isEmpty { PhotoFiles.shared.enrich(projectID: pid, ids: unread, store: store) }
+            }
             router.tab = .projects
             SpaceSync.shared.wake()
             SpaceOriginService.shared.refreshRunningState()
@@ -166,7 +178,12 @@ enum DemoSeed {
             let names = projectName.split(separator: "|").map(String.init)
             for (n, name) in names.enumerated() {
                 let mine = picked.enumerated().filter { $0.offset % names.count == n }.map(\.element)
-                if !mine.isEmpty { _ = store.createProject(name: name, assets: mine) }
+                guard !mine.isEmpty else { continue }
+                let pid = store.createProject(name: name, assets: mine)
+                // A collection of three, for 存入相簿 of a whole collection on the other device (CrossDeviceUITests 4b).
+                if n == 0, let items = store.project(pid)?.items {
+                    _ = store.addCollection(pid, name: "跨设备合集", ids: items.prefix(3).map(\.id))
+                }
             }
             router.tab = .projects
             SpaceSync.shared.wake()
@@ -182,6 +199,79 @@ enum DemoSeed {
             seedPublishers()
             router.tab = .projects
             SpaceSync.shared.wake()
+            return
+        }
+        // `-pfPreviewFolder <dir>`: a 发布 → 新建 发布稿 of the photos in <dir>/xhs on 小红书 (`-pfRoute preview-xhs`;
+        // upright and sideways mixed) or of <dir>/mo on 朋友圈 (`preview-mo`), in file order, opened. Files, not the
+        // photo library: the same run on the Mac.
+        if enabled, !started, let i = args.firstIndex(of: "-pfPreviewFolder"), i + 1 < args.count {
+            started = true
+            if let inbox = store.inbox { store.deleteProject(inbox.id) }
+            let folder = URL(fileURLWithPath: args[i + 1], isDirectory: true)
+            if route == "preview-clip" || route == "preview-clip-pending" {
+                let files = PhotoFiles.scanPictures(in: [folder]).filter(\.isVideo)
+                guard var clip = PhotoFiles.shared.addScanned(files, roots: [folder]).first else { return }
+                if route == "preview-clip-pending" {
+                    clip.w = 0
+                    clip.h = 0
+                    clip.duration = 0
+                }
+                if let made = store.newVideoPost(item: clip, platforms: [.dy]), let post = store.project(made.pid)?.post(made.id) {
+                    router.open(made.pid, post: post)
+                }
+                return
+            }
+            let moments = route == "preview-mo"
+            let root = folder.appendingPathComponent(moments ? "mo" : "xhs")
+            let photos = PhotoFiles.scanPictures(in: [root])
+            let items = PhotoFiles.shared.addScanned(route == "preview-single" ? Array(photos.suffix(1)) : photos, roots: [root])
+            if route == "body-limit", let body = ProcessInfo.processInfo.environment["PUBFLOW_TEST_BODY"] {
+                seedPublishers()
+                guard let made = store.newPhotoPost(items: items, platforms: [.xhs]) else { return }
+                store.updatePost(made.pid, made.id) { $0.caption = Caption(title: tripCaption.title, body: body) }
+                if let post = store.project(made.pid)?.post(made.id) { router.open(made.pid, post: post) }
+                return
+            }
+            if route == "article-marks" {
+                seedPublishers()
+                store.settings.signature = SignatureSettings()
+                store.settings.publishQuality = .original
+                let project = store.createProject(name: "长文配图", items: items)
+                let ids = items.map(\.id)
+                let collection = store.addCollection(project, name: "林间小路", ids: ids)
+                store.updateColl(project, collection) { album in
+                    album.style = FrameStyle.from(look: .white, sign: true, stock: "")
+                }
+                guard let article = store.addArticle(project, cid: collection, photos: ids, handPicked: true, platforms: [.wx]) else { return }
+                store.updateDraft(project, article) { draft in
+                    draft.article?.title = tripCaption.title
+                    // The watermark path submits a full note at the limit.
+                    let words = String(repeating: tripCaption.body, count: 26)
+                    draft.article?.blocks[0] = .text(String(words.prefix(1000)))
+                    draft.mirrorArticle()
+                }
+                if let post = store.project(project)?.post(article) { router.open(project, post: post) }
+                return
+            }
+            if let made = store.newPhotoPost(items: items, platforms: [moments ? .mo : .xhs]),
+               let post = store.project(made.pid)?.post(made.id) {
+                if route == "preview-platforms" {
+                    store.updateDraft(made.pid, made.id) {
+                        $0.caption = Caption(title: "山里的秋天", body: "沿着山路走到湖边\n风一吹，叶子落在水面上\n天黑之前再走一圈。", tags: ["秋天", "红枫", "银杏"])
+                    }
+                    for platform in Platform.photo where platform != .xhs {
+                        store.addTarget(made.pid, to: made.id, platform: platform)
+                    }
+                }
+                if route == "preview-music" || route == "preview-music-wide" {
+                    let slides = items.reversed().prefix(8).map(\.id)
+                    guard let target = store.addMusicVideo(made.pid, cid: nil, photos: slides, song: nil, platforms: [.dy]) else { return }
+                    store.updatePost(made.pid, target) { $0.videoEdit?.aspect = route == "preview-music" ? .r9x16 : .r16x9 }
+                    if let music = store.project(made.pid)?.post(target) { router.open(made.pid, post: music) }
+                } else {
+                    router.open(made.pid, post: post)
+                }
+            }
             return
         }
         guard enabled, !started else { return }
@@ -265,8 +355,9 @@ enum DemoSeed {
         }
         // `-pfBoardMix` on the Mac: a project seeded from a folder (`-pfSpaceOriginFolder`) has no collection yet; give it
         // the demo's, so the project's 发布稿 (`-pfSent`) are made there too.
+        let albumPhotos = args.firstIndex(of: "-pfAlbumPhotos").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
         if args.contains("-pfBoardMix"), p.collections.isEmpty {
-            let photos = p.items.filter { !$0.isVideo }.prefix(8).map(\.id)
+            let photos = p.items.filter { !$0.isVideo }.prefix(albumPhotos ?? 8).map(\.id)
             _ = store.addCollection(p.id, name: "林间小路", ids: Array(photos))
             p = store.project(p.id) ?? p
         }
@@ -328,6 +419,9 @@ enum DemoSeed {
             }
             let look = home ? FrameStyle.from(look: .none, sign: false, stock: "")
                 : FrameStyle.from(look: .film, sign: true, stock: "Kodak Portra 400")
+            if args.contains("-pfPrivatePlace"), let first = c.ids.first {
+                PhotoInfoCache.shared.store(PhotoInfo(place: "中国 示例酒店"), for: first)
+            }
             let have = Set(p.posts(of: c.id).filter(\.isDraft).map(\.platform))
             let seeded: Set<Platform> = home ? [.xhs, .dy, .x] : [.xhs, .mo, .dy]
             if !keep || have != seeded {
@@ -494,8 +588,27 @@ enum DemoSeed {
             guard let post = p.posts.first(where: { $0.cid == cid && $0.platform == pl }) else { return }
             router.open(p.id, post: post)
         }
-        if !["activity", "settings", "publisher"].contains(route) { router.tab = .projects }
+        if !["activity", "settings", "publisher", "route-guide"].contains(route) { router.tab = .projects }
         switch route {
+        case "mixed-projects":
+            let name = "帕米尔高原上的湖泊与村庄"
+            if let existing = store.projects.first(where: { $0.name == name }) {
+                store.moveToFront(existing.id)
+            } else if let clip = p.items.first(where: \.isVideo) {
+                let photos = Array(p.items.filter { !$0.isVideo }.suffix(10))
+                let mixed = store.createProject(name: name, items: photos + [clip])
+                _ = store.addCollection(mixed, name: "帕米尔", ids: photos.map(\.id))
+            }
+        case "article":
+            if let first = store.addArticle(p.id, cid: nil, photos: Array(p.items.prefix(3).map(\.id)), handPicked: true, platforms: [.wx, .xhs]) {
+                store.update(p.id) { project in
+                    guard let index = project.drafts.indices.last else { return }
+                    project.drafts[index].article?.title = tripCaption.title
+                    project.drafts[index].article?.blocks.insert(.text(tripCaption.body), at: 0)
+                    project.drafts[index].mirrorArticle()
+                }
+                if let post = store.project(p.id)?.post(first) { router.open(p.id, post: post) }
+            }
         case "project", "photos", "select", "viewer", "stitch", "edit":
             router.path = [.project(p.id)]
         case "editor":
@@ -519,12 +632,11 @@ enum DemoSeed {
         case "post-xhs", "post-publish", "post-caption":
             open(.xhs)
         case "post-xhs-album":
-            let wanted = args.firstIndex(of: "-pfAlbumPhotos").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
             if let post = p.posts.first(where: { $0.cid == cid && $0.platform == .xhs }), let song = Self.albumSong() {
                 store.updateDraft(p.id, post.id) { d in
                     d.bgm = DraftBGM(song: song.lastPathComponent, songID: MusicStore.digest(song, fresh: true), start: 0, album: true)
                     d.place = ""
-                    if let wanted {
+                    if let wanted = albumPhotos {
                         let photos = Array(p.items.filter { !$0.isVideo }.prefix(wanted).map(\.id))
                         d.ids = photos
                         for k in d.targets.indices { d.targets[k].picks = photos }
@@ -632,6 +744,10 @@ enum DemoSeed {
             router.tab = .settings
         case "publisher":
             router.tab = .settings
+        case "route-guide":
+            // 设置 with the guide over it, as it comes the first time a post is to go to another device.
+            router.tab = .settings
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { router.routeGuide = true }
         default:
             break
         }

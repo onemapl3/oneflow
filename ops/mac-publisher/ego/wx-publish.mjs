@@ -1,4 +1,5 @@
 const D = __DATA__;
+__PLAIN_TOPICS__
 const out = (v) => console.log(JSON.stringify(v));
 const SPACE = D.accountSpace ?? D.space ?? "pubflow 发布";
 const HOME_URL = "https://mp.weixin.qq.com/";
@@ -31,6 +32,7 @@ const title = ARTICLE
   : clip(String(D.title || "").trim() || String(D.body || "").trim().split("\n")[0] || "图集", 20);
 const tail = (s) => (s ? "，" + s : "");
 let note = "";
+let topicNote = "";
 if (!ARTICLE && Array.from(String(D.title || "").trim()).length > 20) note += "，标题超过 20 字，已截短";
 
 // A check that only a person can pass (登录, 验证): the run stops and says so, never tries again.
@@ -179,10 +181,9 @@ if (!ARTICLE) {
   if ((D.images || []).length > MAX_IMAGES) { await end({ state: "failed", message: `公众号贴图一条最多 ${MAX_IMAGES} 张，这条有 ${D.images.length} 张，没发` }); }
   const images = D.images || [];
   if (!images.length) { await end({ state: "failed", message: "这条稿没有图，公众号贴图至少要一张，没发" }); }
-  let desc = String(D.body || "").trim();
-  const tags = (D.tags || []).map((t) => String(t).replace(/^#+/, "").replace(/\s+/g, "")).filter(Boolean).slice(0, 5);
-  if (tags.length) desc += `${desc ? "\n" : ""}${tags.map((t) => "#" + t).join(" ")}`;
-  if (Array.from(desc).length > 1000) { desc = clip(desc, 999) + "…"; note += "，描述超过 1000 字，已截短"; }
+  const body = String(D.body || "").trim();
+  if (Array.from(body).length > 1000) await end({ state: "failed", message: "公众号贴图正文超过 1000 字，没发" });
+  const { text: desc, names, added } = plainTopics(body, D.tags || [], "\n", value => Array.from(value).length <= 1000);
   await page.setInputFiles("input[type=file] >> nth=1", images);
   const up = await page.waitForFunction((n) => {
     const items = [...document.querySelectorAll(".image-selector__bottom-list-item")];
@@ -210,10 +211,12 @@ if (!ARTICLE) {
     body: document.querySelector("[data-pf-body]")?.innerText ?? "",
     n: document.querySelectorAll(".image-selector__bottom-list-item").length,
   })).catch(() => null);
-  if (!got || squash(got.title) !== squash(title) || (desc && squash(got.body) !== squash(desc)) || got.n !== images.length) {
+  topicNote = plainTopicNote(body, got?.body, names, added, squash);
+  if (!got || squash(got.title) !== squash(title) || topicNote === null || got.n !== images.length) {
     await shot();
     await end({ state: "failed", message: `公众号贴图没填全（标题、描述或图片数和要发的不一样），没发${got ? `，页面上 ${got.n} 张图` : ""}` });
   }
+  note += topicNote;
 }
 
 // ---- 文章 ----
@@ -442,7 +445,7 @@ if (D.nativeSchedule) {
       await end({ state: "done", message: "试运行，已填写并核对公众号定时时间，没点最终发表" });
     }
     await confirm();
-    console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title }));
+    console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title, topicNote }));
     await page.click("[data-pf-wx-final]", { label: "提交公众号平台定时" });
     await page.waitForTimeout(2000);
     await shot("-after");
@@ -464,7 +467,7 @@ if (btn.n !== 1 || btn.disabled) {
 }
 
 // ---- really publish (never run by a test) ----
-console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title }));
+console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title, topicNote }));
 await page.click("[data-pf-send]", { label: "publish" });
 await page.waitForTimeout(2500);
 let result = null;

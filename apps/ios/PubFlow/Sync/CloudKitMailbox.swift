@@ -205,6 +205,10 @@ actor CloudKitMailbox: CloudMailbox {
                 since = r.changeToken
                 if !r.moreComing { break }
             }
+        } catch let e as CKError where e.code == .changeTokenExpired && token != nil {
+            // The token is not this iCloud's (expired, or kept by a build on the other environment: a development build's
+            // ledger read by a TestFlight one): the zone is read again from the start, not asked with it for ever.
+            return try await changes(in: zone, since: nil)
         } catch { throw map(error) }
         let data = since.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) } ?? Data()
         return (records, data)

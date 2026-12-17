@@ -240,13 +240,18 @@ final class HostJobs {
         guard flag(m["confirm"]) else { throw HostFailure(400, "not confirmed") }
         func field(_ key: String, _ length: Int) -> String { String(((m[key] as? String) ?? "").prefix(length)) }
         let schedule = m["schedule"] as? String
-        return ["id": id, "project": field("project", 80), "collection": field("collection", 80), "title": field("title", 100),
+        var manifest: HostJSON = ["id": id, "project": field("project", 80), "collection": field("collection", 80), "title": field("title", 100),
                 "body": field("body", 2000), "tags": (m["tags"] as? [String] ?? []).prefix(10).map { String($0.prefix(30)) },
                 "place": String((m["place"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)),
-                "images": images, "platforms": specs, "dry": flag(m["dry"]), "schedule": Self.date(schedule) == nil ? NSNull() as Any : schedule! as Any]
+                "images": images, "platforms": specs, "schedule": Self.date(schedule) == nil ? NSNull() as Any : schedule! as Any]
+        #if PUBFLOW_TESTING
+        manifest["dry"] = flag(m["dry"])
+        #endif
+        return manifest
     }
 
     func submit(id: String, body: HostJSON, device: String) throws -> HostJSON {
+        if let refusal = PublisherManifest.refusal(for: body["dry"]) { throw refusal }
         let platforms = try supportedPlatforms(body)
         let digest = hostDigest(Data(try canonical(body).utf8))
         guard var s = try read(id) else { throw HostFailure(409, "upload the images first") }
@@ -290,22 +295,29 @@ final class HostJobs {
     }
 
     func claim() throws -> PublisherJob? {
-        var best: (Date, HostStatus)?
+        var pending: [(Date, HostStatus)] = []
         for id in try ids().sorted() {
             let s = try status(id)
-            guard ["queued", "scheduled"].contains(s.state), let due = Self.date(s.schedule ?? s.submitted), due <= Date(),
-                  best == nil || due < best!.0 else { continue }
-            best = (due, s)
+            guard ["queued", "scheduled"].contains(s.state), let due = Self.date(s.schedule ?? s.submitted), due <= Date() else { continue }
+            pending.append((due, s))
         }
-        guard var s = best?.1 else { return nil }
-        let folder = dir(s.id)
-        let data = try Data(contentsOf: folder.appendingPathComponent("manifest.json"))
-        let m = try JSONDecoder().decode(PublisherManifest.self, from: data)
-        s.state = "claimed"
-        s.claimed = Self.timestamp()
-        s.platforms = s.platforms.mapValues { _ in HostPlatformStatus(state: "queued") }
-        try save(s)
-        return PublisherJob(id: s.id, manifest: m, files: folder.appendingPathComponent("files", isDirectory: true))
+        for (_, var status) in pending.sorted(by: { $0.0 < $1.0 }) {
+            let folder = dir(status.id)
+            let data = try Data(contentsOf: folder.appendingPathComponent("manifest.json"))
+            let manifest = try JSONDecoder().decode(PublisherManifest.self, from: data)
+            if let refusal = manifest.refusal {
+                status.platforms = status.platforms.mapValues { _ in HostPlatformStatus(state: "failed", message: refusal.message) }
+                status.settle()
+                try save(status)
+                continue
+            }
+            status.state = "claimed"
+            status.claimed = Self.timestamp()
+            status.platforms = status.platforms.mapValues { _ in HostPlatformStatus(state: "queued") }
+            try save(status)
+            return PublisherJob(id: status.id, manifest: manifest, files: folder.appendingPathComponent("files", isDirectory: true))
+        }
+        return nil
     }
 
     func report(id: String, platform: String, state: String, message: String?) throws -> Bool {
@@ -316,7 +328,7 @@ final class HostJobs {
         var started = s.started ?? []
         if state == "running", !started.contains(platform) { started.append(platform) }
         s.started = started
-        s.platforms[platform] = HostPlatformStatus(state: state, message: message.map { String($0.prefix(200)) })
+        s.platforms[platform] = HostPlatformStatus(state: state, message: message.map { String($0.prefix(1024)) })
         s.progressed = Self.timestamp()
         s.settle()
         try save(s)

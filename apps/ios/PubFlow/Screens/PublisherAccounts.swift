@@ -201,7 +201,7 @@ struct LoginSheet: View {
                 VStack(spacing: 12) {
                     Image(systemName: on.symbol).font(.system(size: 44)).foregroundStyle(.secondary)
                     Text("请在「\(on.name)」上登录微信").font(.headline)
-                    Text("打开「\(on.name)」上的电脑版微信，用手机微信扫码登录。登好后回到「\(on.name)」的页面点「检查账号」，朋友圈就由它自动发布。")
+                    Text(Machine.howToLogIn(platform, on: on.name) + "登好后回到「\(on.name)」的页面点「检查账号」，朋友圈就由它自动发布。")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
@@ -241,7 +241,7 @@ struct LoginSheet: View {
                         } else {
                             ProgressView().frame(width: 240, height: 240)
                         }
-                        Text(login?.message ?? "请用\(label) App 扫描二维码登录。")
+                        Text(login?.message ?? Machine.howToLogIn(platform, on: on.name))
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
@@ -279,7 +279,7 @@ struct LoginSheet: View {
                     VStack(spacing: 12) {
                         Image(systemName: on.symbol).font(.system(size: 44)).foregroundStyle(.secondary)
                         Text("请到「\(on.name)」上完成登录").font(.headline)
-                        Text(login?.message ?? "\(label) 已在「\(on.name)」上打开。登录完成后将自动重新检查。")
+                        Text(!onDevice && platform == "x" ? Machine.howToLogIn(platform, on: on.name) : login?.message ?? "\(label) 已在「\(on.name)」上打开。登录完成后将自动重新检查。")
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         ProgressView()
                     }

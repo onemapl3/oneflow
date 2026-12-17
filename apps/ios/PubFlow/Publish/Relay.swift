@@ -1049,11 +1049,9 @@ struct Relay {
 
     func submit(job: String, manifest: [String: Any]) async throws {
         if await MainActor.run(body: { PublishRun.takenBack.contains(job) }) { throw CancellationError() }
+        #if PUBFLOW_TESTING
         var manifest = manifest
-        // `-pfDry YES` (a demo run only): every job asks the 发布机 for a 试运行, so a test through the real 发布机 stops before
-        // the platform's 发布 button and nothing goes out.
-        #if DEBUG
-        if DemoSeed.enabled && UserDefaults.standard.bool(forKey: "pfDry") { manifest["dry"] = true }
+        if PublisherManifest.requestedDryRun { manifest["dry"] = true }
         #endif
         if let c = viaCloud { return try await c.submit(job: job, manifest: manifest) }
         let d = try JSONSerialization.data(withJSONObject: manifest)
@@ -1507,7 +1505,7 @@ final class Machine: ObservableObject {
         guard let p else { return .stopped(.serverUnreachable) }
         switch route {
         case .icloud?: return await viaICloud(p)
-        case .server?: return await viaServer(p)
+        case .server?, .official?: return await viaServer(p)
         case nil: return .stopped(.notChosen)
         }
     }
@@ -1715,7 +1713,9 @@ enum StatusSync {
     static func stage(_ d: RelayDoing) -> String? {
         switch d.step {
         case "fetch": return "正在接收稿件" + (d.percent.map { " \($0)%" } ?? "")
-        case "run": return d.dry == true ? "试运行，只填写、不发布" : "正在发布"
+        case "run":
+            if d.dry == true { return Build.testing ? "试运行，只填写、不发布" : "测试单，不会发布" }
+            return "正在发布"
         default: return nil
         }
     }

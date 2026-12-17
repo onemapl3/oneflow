@@ -246,7 +246,7 @@ final class MarkEffectsTests: XCTestCase {
     }
 
     /// A plate too big for the photo (the mark at 100%, the padding at its widest) makes the mark smaller instead of
-    /// being cut at the edges; one in the border stays whole on the picture too (Codex, second round).
+    /// being cut at the edges; one in the border stays whole on the picture too.
     func testAPlateTooBigForThePhotoIsNotCut() throws {
         let name = try savedPicture(300, 300) { c, s in
             UIColor.red.setFill()
@@ -287,7 +287,7 @@ final class MarkEffectsTests: XCTestCase {
     }
 
     /// A plate with round ends and no padding leaves the corners of a square picture on the photo: 自动 does not take
-    /// it for their ground, so on a dark photo they stay light (Codex, second round).
+    /// it for their ground, so on a dark photo they stay light.
     func testAPlateThatLeavesInkOutIsNoGround() throws {
         let name = try savedPicture(300, 300) { c, s in
             UIColor.white.setFill()
@@ -314,7 +314,7 @@ final class MarkEffectsTests: XCTestCase {
 
     /// A picture with see-through parts: the shadow and the outline go round it, not into it.
     func testSeeThroughPartsOfAPictureStayAsTheyAre() throws {
-        // Half see-through, and all but clear (6%, Codex's second round): next to the solid half too.
+        // Half see-through, and all but clear (6%): next to the solid half too.
         for clear in [0.5, 0.06] {
             let name = try savedPicture(400, 200) { c, s in
                 UIColor.red.setFill()

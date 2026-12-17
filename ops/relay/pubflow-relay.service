@@ -1,0 +1,26 @@
+[Unit]
+Description=OneFlow relay (phone -> 发布机 publishing queue)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/pubflow/relay/relay.py
+DynamicUser=yes
+StateDirectory=pubflow-relay
+LoadCredential=tokens.json:/etc/pubflow-relay/tokens.json
+Environment=PUBFLOW_RELAY_DATA=/var/lib/pubflow-relay
+Environment=PUBFLOW_RELAY_PORT=8091
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

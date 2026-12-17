@@ -115,7 +115,7 @@ enum WebLogin {
             case "failed":
                 fail(now["message"] as? String ?? "登录失败，请再试一次"); return
             case "device":
-                if !saidDevice { step(.device("X 的登录窗口已在这台 Mac 上打开，请在窗口里登录（可以用 Google 登录），登好后这里会自动确认。")) }
+                if !saidDevice { step(.device(Machine.howToLogIn(site.rawValue, on: "这台 Mac"))) }
                 saidDevice = true
                 lastReady = Date()
             case "qr":

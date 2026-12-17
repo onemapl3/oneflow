@@ -19,12 +19,19 @@ final class MacWorker: ObservableObject {
     @Published private(set) var line = ""
     @Published private(set) var problem: String?
     @Published private(set) var lastSeen: Date?
+    /// On with no publisher token on this Mac (the website download): jobs come from iCloud only, through
+    /// `MacCloudSink` into `MacCloudQueue`, and are run here as the server's are.
+    @Published private(set) var cloudOnly = false
 
     static let onKey = "oneflow.macPublisher.on"
     let config: Config?
     private let instance = UUID().uuidString.lowercased()
     private let platforms = WebSite.allCases.map(\.rawValue)
     private var token = ""
+    /// The relay of the key it runs with (`credential`).
+    private var relay: URL?
+    /// Jobs are only filled (试运行): a test relay on this Mac.
+    private var dry = false
     private var loop: Task<Void, Never>?
     private var beats: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
@@ -46,7 +53,9 @@ final class MacWorker: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         guard let address = env["ONEFLOW_RELAY"], let relay = RelayAddress.parse(address),
               relay.scheme == "https", let file = env["ONEFLOW_WORKER_TOKEN_FILE"], !file.isEmpty else {
-            config = nil
+            // Not set: the built-in relay with a token there, else (the website download) jobs from iCloud only.
+            config = Config(relay: RelayAddress.owner,
+                            tokenFile: URL(fileURLWithPath: AgentBrowser.realHome).appending(path: ".config/pubflow/worker.token"), test: false)
             return
         }
         let local = ["localhost", "127.0.0.1"].contains(relay.host ?? "")
@@ -60,7 +69,60 @@ final class MacWorker: ObservableObject {
         if config?.test == true || UserDefaults.standard.bool(forKey: Self.onKey) { start() }
     }
 
-    var hasToken: Bool { config.map { FileManager.default.fileExists(atPath: $0.tokenFile.path) } ?? false }
+    var hasToken: Bool { credential() != nil }
+
+    /// Which 发布机 this Mac is: this Mac's token file (the Node publisher's), else the 发布机 it opened in its space on the
+    /// official relay (`becomeSpacePublisher`).
+    private func credential() -> (relay: URL, token: String, test: Bool)? {
+        #if PUBFLOW_TESTING
+        // A test of a stranger's Mac (`-pfOfficialRelay`): the token file on this Mac is not theirs.
+        let stranger = OfficialRelay.arg("-pfOfficialRelay") != nil
+        #else
+        let stranger = false
+        #endif
+        if !stranger, let config, let t = try? String(contentsOf: config.tokenFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           !t.isEmpty {
+            return (config.relay, t, config.test)
+        }
+        guard let id = RelayIdentity.spaceOpened() else { return nil }
+        var test = false
+        #if PUBFLOW_TESTING
+        test = SpaceSync.isLoopback(id.relay)
+        #endif
+        return (id.relay, id.token, test)
+    }
+
+    /// 当发布机 on a Mac with no 发布机 yet, in its space on the official relay: opened there (the same one again when it was
+    /// before), kept, and on.
+    func becomeSpacePublisher() async throws {
+        do {
+            guard let client = SpaceSync.shared.officialClient, let relay = SpaceSync.shared.officialIdentity?.relayURL else {
+                throw SpaceClient.SpaceError.http(401, "请先登录 OneFlow 官方服务器。")
+            }
+            let opened = try await client.openPublisher(name: name)
+            guard RelayIdentity.keepSpaceOpened(RelayIdentity(relay: relay, publisher: opened.publisher.id, token: opened.token,
+                                                              name: opened.publisher.name)) else {
+                throw SpaceClient.SpaceError.http(0, "无法在钥匙串里保存登录信息，请重试。")
+            }
+        } catch {
+            problem = OfficialAccount.say(error)
+            throw error
+        }
+        stop()
+        setOn(true)
+    }
+
+    /// What this Mac takes posts from, as its page says it: the official relay or the person's own.
+    var serverName: String {
+        guard let c = credential() else { return OfficialRelay.offered ? "OneFlow 官方服务器" : "自建服务器" }
+        return OfficialRelay.isOfficial(c.relay) ? "OneFlow 官方服务器" : "自建服务器"
+    }
+
+    /// `word` and `serverName`, with the space Chinese takes before a Latin word.
+    func after(_ word: String) -> String {
+        let s = serverName
+        return word + (s.first?.isASCII == true ? " " : "") + s
+    }
 
     func setOn(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.onKey)
@@ -68,15 +130,18 @@ final class MacWorker: ObservableObject {
     }
 
     func start() {
-        guard loop == nil, let config else { return }
-        guard let t = try? String(contentsOf: config.tokenFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else {
-            problem = "这台 Mac 上没有发布机令牌"
-            return
-        }
-        token = t
+        guard loop == nil else { return }
+        // A 发布机 of a server (the token file, or the one opened in its space on the official relay); with neither,
+        // iCloud only.
+        let c = credential()
+        token = c?.token ?? ""
+        relay = c?.relay
+        dry = c?.test ?? (config?.test == true)
+        cloudOnly = c == nil
+        if cloudOnly { MacCloudQueue.recover() }
         problem = nil
         running = true
-        line = "正在连接"
+        line = cloudOnly ? "等待新稿" : "正在连接"
         beats = Task { [weak self] in
             let kind = await Self.macKind()
             self?.kind = kind
@@ -86,6 +151,7 @@ final class MacWorker: ObservableObject {
             }
         }
         loop = Task { [weak self] in await self?.work() }
+        if cloudOnly { CloudSync.shared.applyBridge() }
         CloudSync.shared.publisherChanged()
     }
 
@@ -94,7 +160,39 @@ final class MacWorker: ObservableObject {
         loop = nil; beats = nil; watcher = nil
         running = false
         line = ""
+        if cloudOnly {
+            cloudOnly = false
+            CloudSync.shared.applyBridge()
+        }
         CloudSync.shared.publisherChanged()
+    }
+
+    /// A job came in from iCloud: looked at now, not on the next round.
+    func nudge() { wake = true }
+
+    /// 重新检查 asked on a phone through iCloud.
+    func askCheck() { checkRequested = true; wake = true }
+
+    /// This 发布机 as phones see it through iCloud when it has no server (`MacCloudSink`): who is logged in, accounts added
+    /// beside each platform's own under "<platform>/<id>" as the server's copy has them (`RelaySink.beat`).
+    func cloudBeat() -> CloudBeat? {
+        guard running, cloudOnly else { return nil }
+        let accounts = WebAccounts.shared
+        let snapshot = accounts.snapshot()
+        var all = snapshot.accounts
+        for (p, list) in snapshot.platformAccounts {
+            for row in list as? [[String: Any]] ?? [] {
+                if let id = row["id"] as? String, id != RelayAccount.main { all["\(p)/\(id)"] = row }
+            }
+        }
+        func decode<T: Decodable>(_ v: Any?, _: T.Type) -> T? {
+            guard let v, let d = try? JSONSerialization.data(withJSONObject: v) else { return nil }
+            return try? JSONDecoder().decode(T.self, from: d)
+        }
+        return CloudBeat(name: name, kind: "mac", can: ["account"], online: true, busy: busy || remoteActive,
+                         doing: decode(doing ?? (remoteActive ? ["step": "login"] : nil), RelayDoing.self),
+                         logins: accounts.logins, loginsChecked: loginsChecked.map(Date.init(timeIntervalSince1970:)),
+                         accounts: decode(all, [String: RelayAccount].self) ?? [:])
     }
 
     // MARK: Relay
@@ -102,12 +200,12 @@ final class MacWorker: ObservableObject {
     struct RelayError: Error { let status: Int; let text: String }
 
     private func api(_ path: String, method: String = "GET", json: Any? = nil, timeout: TimeInterval = 45) async throws -> Any? {
-        guard let config else { throw RelayError(status: 0, text: "no relay") }
+        guard let relay else { throw RelayError(status: 0, text: "no relay") }
         let retry = method == "GET" || path.hasPrefix("jobs/")
         let backoff: [Double] = retry ? [2, 5, 10, 20] : []
         var attempt = 0
         while true {
-            var request = URLRequest(url: URL(string: path, relativeTo: config.relay)!)
+            var request = URLRequest(url: URL(string: path, relativeTo: relay)!)
             request.httpMethod = method
             request.timeoutInterval = timeout
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -121,7 +219,12 @@ final class MacWorker: ObservableObject {
                 if status == 401 { problem = "发布机令牌失效"; throw RelayError(status: 401, text: "") }
                 if status == 204 { return nil }
                 if (200..<300).contains(status) { lastSeen = Date(); problem = nil; return try? JSONSerialization.jsonObject(with: data) }
-                let text = String(decoding: data.prefix(120), as: UTF8.self)
+                let text = String(decoding: data.prefix(400), as: UTF8.self)
+                // The official relay's month or storage full: no use asking again; its words where the state is.
+                if RelayLimit.final(data) {
+                    problem = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+                    throw RelayError(status: status, text: text)
+                }
                 if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(status) || attempt >= backoff.count {
                     throw RelayError(status: status, text: text)
                 }
@@ -135,24 +238,40 @@ final class MacWorker: ObservableObject {
         }
     }
 
-    private func download(_ job: String, _ name: String, to file: URL) async throws {
-        guard let config else { return }
-        var request = URLRequest(url: URL(string: "jobs/\(job)/files/\(name)", relativeTo: config.relay)!)
-        request.timeoutInterval = 300
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        var lastError: Error?
-        for wait in [0.0, 2, 5, 10, 20] {
-            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
-            do {
-                let (tmp, response) = try await URLSession.shared.download(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard status == 200 else { throw RelayError(status: status, text: "GET files/\(name)") }
-                try? FileManager.default.removeItem(at: file)
-                try FileManager.default.moveItem(at: tmp, to: file)
-                return
-            } catch { lastError = error }
+    private func fetchProgress(_ job: String, _ platforms: [String], percent: Int) async -> Bool {
+        if var progress = doing, progress["job"] as? String == job {
+            progress["percent"] = percent
+            doing = progress
+            await heartbeat()
         }
-        throw lastError ?? RelayError(status: 0, text: name)
+        for platform in platforms {
+            guard await report(job, platform, "queued", "正在接收稿件 \(percent)%") == "ok" else { return false }
+        }
+        return true
+    }
+
+    private func download(_ job: String, names: [String], into folder: URL, platforms: [String]) async throws {
+        guard let relay else { return }
+        for platform in platforms {
+            guard await report(job, platform, "queued", "正在接收稿件") == "ok" else { throw JobFetch.Failure.ended }
+        }
+        let gate = JobFetchProgressGate()
+        let authorization = "Bearer " + token
+        var fetch = JobFetch(session: .shared, request: { path in
+            var request = URLRequest(url: URL(string: path, relativeTo: relay)!)
+            request.timeoutInterval = 300
+            request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            return request
+        })
+        fetch.beat = { [weak self] percent in
+            guard gate.shouldReport(percent) else { return }
+            _ = await self?.fetchProgress(job, platforms, percent: percent)
+        }
+        fetch.keepAlive = { [weak self] in
+            guard let self else { return false }
+            return await self.fetchProgress(job, platforms, percent: gate.percent)
+        }
+        try await fetch.fetch(job: job, names: names, into: folder)
     }
 
     /// "ok", "cancelled" (409: the phone took it back) or "error". `scan`: the code the platform waits on, for the phone
@@ -162,17 +281,21 @@ final class MacWorker: ObservableObject {
                         submitted: [String: Any]? = nil, phase: String? = nil, url: String? = nil, scan: Data? = nil) async -> String {
         var status: [String: Any] = ["platform": platform, "state": state]
         if let scan { status["scan"] = scan.base64EncodedString() }
-        if let message { status["message"] = String(message.prefix(200)) }
+        if let message { status["message"] = String(message.prefix(1024)) }
         if let submitted { status["submitted"] = submitted }
         if let phase { status["phase"] = phase }
         if let url { status["url"] = url }
+        if cloudOnly {
+            MacCloudQueue.report(job, platform, state, status["message"] as? String, phase: phase, url: url)
+            return "ok"
+        }
         do { _ = try await api("jobs/\(job)/status", method: "POST", json: status); return "ok" }
         catch let e as RelayError where e.status == 409 { return "cancelled" }
         catch { return "error" }
     }
 
     func heartbeat() async {
-        guard running else { return }
+        guard running, !cloudOnly else { return }
         let accounts = WebAccounts.shared
         var body: [String: Any] = [
             "name": name, "logins": accounts.logins, "busy": busy || remoteActive, "instance": instance, "version": "3",
@@ -212,12 +335,15 @@ final class MacWorker: ObservableObject {
                     await checkLogins()
                 }
                 do {
-                    if let job = try await api("worker/claim", method: "POST",
-                                               json: ["can": ["cover", "account", "bili", "nativeSchedule", "wxNativeSchedule"]]) as? [String: Any] {
+                    let job = cloudOnly ? MacCloudQueue.next()
+                        : try await api("worker/claim", method: "POST",
+                                        json: ["can": ["cover", "account", "bili", "nativeSchedule", "wxNativeSchedule"]]) as? [String: Any]
+                    if let job {
                         worked = true
                         busy = true
                         await heartbeat()
                         await handle(job)
+                        if cloudOnly, let id = job["id"] as? String { MacCloudQueue.finish(id) }
                         busy = false
                         doing = nil
                         line = "等待新稿"
@@ -271,12 +397,23 @@ final class MacWorker: ObservableObject {
     private func handle(_ m: [String: Any]) async {
         guard let id = m["id"] as? String, id.range(of: #"^[A-Za-z0-9_-]{1,80}$"#, options: .regularExpression) != nil else { return }
         let specs = m["platforms"] as? [String: [String: Any]] ?? [:]
+        if let refusal = PublisherManifest.refusal(for: m["dry"]) {
+            for platform in specs.keys { await report(id, platform, "failed", refusal.message) }
+            return
+        }
         if let original = m["verifySubmission"] as? [String: Any] {
             await verifyScheduled(id, m, specs, original)
             return
         }
-        let dry = config?.test == true || m["dry"] as? Bool == true
-        doing = ["job": id, "step": "fetch", "dry": dry]
+        #if PUBFLOW_TESTING
+        let live = !dry && m["dry"] as? Bool != true
+        #else
+        let live = true
+        #endif
+        doing = ["job": id, "step": "fetch"]
+        #if PUBFLOW_TESTING
+        doing?["dry"] = !live
+        #endif
         line = "正在取稿"
         await heartbeat()
         let dir = URL.applicationSupportDirectory.appending(path: "MacPublisher/jobs/\(id)", directoryHint: .isDirectory)
@@ -291,12 +428,13 @@ final class MacWorker: ObservableObject {
                 names.insert(spec["video"] as? String ?? "video.mp4")
                 if let c = spec["cover"] as? String { names.insert(c) }
             }
-            for name in names where name.range(of: #"^[A-Za-z0-9._-]{1,120}$"#, options: .regularExpression) != nil && !name.hasPrefix(".") {
-                try await download(id, name, to: dir.appending(path: name))
-            }
+            let files = names.filter { $0.range(of: #"^[A-Za-z0-9._-]{1,120}$"#, options: .regularExpression) != nil && !$0.hasPrefix(".") }
+            // From iCloud the files came with the job (`MacCloudQueue.accept`).
+            if !cloudOnly { try await download(id, names: files.sorted(), into: dir, platforms: Array(specs.keys)) }
         } catch {
+            if Task.isCancelled { return }
             let text = (error as? RelayError)?.text ?? error.localizedDescription
-            for p in specs.keys { await report(id, p, "failed", "准备文件失败：" + text) }
+            for p in specs.keys { await report(id, p, "failed", "准备文件失败：" + Self.fetchMessage(error, fallback: text)) }
             return
         }
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "OneFlow 发布")
@@ -306,7 +444,10 @@ final class MacWorker: ObservableObject {
             let start = await report(id, key, "running", key == "bili" ? (spec["mode"] as? String == "video" ? "正在准备 B 站视频投稿" : "正在准备 B 站图文动态") : nil)
             if start == "cancelled" { continue }
             if start != "ok" { break }
-            doing = ["job": id, "step": "run", "dry": dry, "platform": key]
+            doing = ["job": id, "step": "run", "platform": key]
+            #if PUBFLOW_TESTING
+            doing?["dry"] = !live
+            #endif
             await heartbeat()
             guard let site = WebSite(rawValue: key) else {
                 await report(id, key, "failed", "这台 Mac 不发朋友圈")
@@ -324,7 +465,8 @@ final class MacWorker: ObservableObject {
             }
             let post = WebPublish.Post(manifest: m, platform: site, dir: dir)
             var told = Date.distantPast, said = ""
-            let result = await WebPublish.run(post, account: account, dir: dir, live: !dry, stop: { [weak self] in
+            var progressReportTask: Task<Void, Never>?
+            let result = await WebPublish.run(post, account: account, dir: dir, live: live, stop: { [weak self] in
                 guard let self else { return true }
                 return await self.cancelRequested(id)
             }, progress: { [weak self] text in
@@ -332,7 +474,11 @@ final class MacWorker: ObservableObject {
                 self.line = "\(site.name)：\(text)"
                 guard text != said, Date().timeIntervalSince(told) > 3 else { return }
                 said = text; told = Date()
-                Task { await self.report(id, key, "running", text) }
+                let previous = progressReportTask
+                progressReportTask = Task {
+                    await previous?.value
+                    await self.report(id, key, "running", text)
+                }
             }, pressing: { [weak self] in
                 // From here the post may be out: the phone can no longer take it back.
                 await self?.report(id, key, "running", "已点发布，等平台回应", phase: "submitted")
@@ -344,6 +490,7 @@ final class MacWorker: ObservableObject {
                 self.line = "\(site.name)：\(said)"
                 await self.report(id, key, "running", said, scan: code)
             })
+            await progressReportTask?.value
             if result.state == "submitted", let sub = result.submitted {
                 // Clicked: whether it went out, and its link (the phone's 查看作品), is read from the works list.
                 await report(id, key, "running", "正在作品后台核实", phase: "verifying")
@@ -357,12 +504,24 @@ final class MacWorker: ObservableObject {
                     let aside = result.message.range(of: #"（投稿页另有.*）"#, options: .regularExpression).map { String(result.message[$0]) } ?? ""
                     checked.message = "已发布，" + checked.message + aside
                 }
-                await report(id, key, checked.state, checked.message, url: checked.url)
+                await report(id, key, checked.state, checked.message + result.topicNote, url: checked.url)
                 continue
             }
             let state = ["done", "needs_user", "awaiting_schedule"].contains(result.state) ? result.state : "failed"
             // Fixed steps that read the work's link themselves (WxArticle) come back done with it.
             await report(id, key, state, result.message, submitted: result.submitted, url: result.url)
+        }
+    }
+
+    private static func fetchMessage(_ error: Error, fallback: String) -> String {
+        guard let failure = error as? JobFetch.Failure else { return fallback }
+        switch failure {
+        case .ended:
+            return "这份稿已撤回"
+        case let .stalled(minutes, percent):
+            return "取稿连续 \(minutes) 分钟没有收到数据（\(percent)%），请检查网络后重试"
+        case let .status(code, name):
+            return "中转站返回 \(code)，取不到 \(name)"
         }
     }
 
@@ -403,7 +562,7 @@ final class MacWorker: ObservableObject {
         }
     }
 
-    private static func date(_ v: Any?) -> Date? {
+    nonisolated static func date(_ v: Any?) -> Date? {
         if let n = v as? Double { return Date(timeIntervalSince1970: n > 1e11 ? n / 1000 : n) }
         guard let s = v as? String else { return nil }
         let f = ISO8601DateFormatter()
@@ -413,7 +572,8 @@ final class MacWorker: ObservableObject {
     }
 
     private func cancelRequested(_ id: String) async -> Bool {
-        (try? await api("jobs/\(id)") as? [String: Any])?["cancelRequested"] as? Bool == true
+        guard !cloudOnly else { return false }
+        return (try? await api("jobs/\(id)") as? [String: Any])?["cancelRequested"] as? Bool == true
     }
 
     // MARK: Logins asked for on a phone

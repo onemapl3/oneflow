@@ -114,8 +114,9 @@ final class PublishRun: ObservableObject, Identifiable {
         if before.isVideo, before.videoEdit == nil { store.updatePost(pid, id) { $0.videoEdit = VideoEdit.of(before) } }
         // What goes out is kept as it is now, so what is changed on the 发布稿's other platforms does not reach it.
         store.freeze(pid, id)
-        guard let p = store.project(pid), let post = p.post(id) else { return }
-        let c = p.collection(post.cid)
+        guard let p = store.project(pid), let draft = p.post(id) else { return }
+        let c = p.collection(draft.cid)
+        let post = draft.applyingArticleStyle(c)
         var bg = UIBackgroundTaskIdentifier.invalid
         bg = UIApplication.shared.beginBackgroundTask(withName: "pubflow-publish") {
             UIApplication.shared.endBackgroundTask(bg)
@@ -276,17 +277,14 @@ final class PublishRun: ObservableObject, Identifiable {
             return
         }
 
-        // Resolve XHS location concurrently while photos render.
-        let placeTask = Task { @MainActor in await Self.sentPlace(p, post, library: library) }
         do {
             guard relay.stillPaired else { throw RelayError.removed }
-            let place = try await renderAndSubmitPhotos(
+            let submitted = try await renderAndSubmitPhotos(
                 items: Array(items), post: post, store: store, library: library, dir: dir, job: jid,
                 relay: relay, quality: nil, renderCache: renderCache, pid: pid, platformKey: pl.rawValue,
-                scheduled: schedule != nil, record: &record, placeTask: placeTask
-            ) { count, placeVal in
+                scheduled: schedule != nil, record: &record
+            ) { count in
                 var manifest = Self.manifest(jid, p, post, c, images: count)
-                if let placeVal { manifest["place"] = placeVal }
                 var spec: [String: Any] = ["count": count, "mode": "images"]
                 if pl == .dy, let want = p.draft(of: post.id)?.bgm?.douyin { spec["music"] = want }
                 if pl == .mo, let v = post.visibility, ["private", "friends"].contains(v) { spec["visibility"] = v }
@@ -296,7 +294,7 @@ final class PublishRun: ObservableObject, Identifiable {
                 Self.stampXHS(&manifest, post, publisher: relay.cfg.publisher ?? DeviceTarget.current)
                 return manifest
             }
-            guard place else { return } // render failed & already marked failed
+            guard submitted else { return }
             record.platforms[pl.rawValue] = PubPlatform(state: schedule == nil ? .queued : .scheduled)
         } catch RelayError.uncertain {
             unsure(&record, pl.rawValue)
@@ -304,7 +302,6 @@ final class PublishRun: ObservableObject, Identifiable {
             sendError = RouteFailure.say(error, way: relay.cfg.way, name: Self.publisherName(relay))
             record.platforms[pl.rawValue] = PubPlatform(state: .failed, message: sendError)
         }
-        placeTask.cancel()
         save(record, store, pid)
         phase = .sent
         // The copy for the album once the job is handed over, so it doesn't hold the publishing up.
@@ -336,12 +333,10 @@ final class PublishRun: ObservableObject, Identifiable {
             }
             var manifest = given
             if post.suggestTopics == false { Self.stampSuggest(&manifest, post) }
-            // A 试运行 says so in the manifest: the scripts stop before the Post button whatever else is set.
+            #if PUBFLOW_TESTING
             manifest["dry"] = !real
+            #endif
             manifest.removeValue(forKey: "schedule")
-            if manifest["place"] == nil, let p = store.project(pid), let place = await Self.sentPlace(p, post, library: library) {
-                manifest["place"] = place
-            }
             let data = try JSONSerialization.data(withJSONObject: manifest)
             job = PublisherJob(id: jid, manifest: try JSONDecoder().decode(PublisherManifest.self, from: data), files: folder)
         } catch {
@@ -375,8 +370,6 @@ final class PublishRun: ObservableObject, Identifiable {
         var record = record
         guard let p = store.project(pid), let a = post.article else { return }
         let key = post.platform.rawValue
-        var styled = post
-        if a.framed == true { styled.style = post.frameStyle(c) }
         let photos = Array(a.photos.compactMap { p.item($0) }.filter { !$0.isVideo }.prefix(35))
         let jid = record.id
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pubflow-\(jid)", isDirectory: true)
@@ -394,10 +387,10 @@ final class PublishRun: ObservableObject, Identifiable {
         do {
             guard relay.stillPaired else { throw RelayError.removed }
             let ok = try await renderAndSubmitPhotos(
-                items: photos, post: styled, store: store, library: library, dir: dir, job: jid,
+                items: photos, post: post, store: store, library: library, dir: dir, job: jid,
                 relay: relay, quality: .original, renderCache: renderCache, pid: pid, platformKey: key,
-                scheduled: schedule != nil, record: &record, placeTask: nil
-            ) { count, _ in
+                scheduled: schedule != nil, record: &record
+            ) { count in
                 var manifest = Self.manifest(jid, p, post, c, images: count)
                 var article: [String: Any] = ["title": a.title, "summary": a.summaryNow,
                                               "blocks": a.blocks.compactMap { b -> [String: Any]? in
@@ -592,7 +585,6 @@ final class PublishRun: ObservableObject, Identifiable {
         guard let p = store.project(pid) else { return }
         if relay.canUseBackgroundUpload {
             var manifest = Self.manifest(record.id, p, post, c, images: 0)
-            if let place = await Self.sentPlace(p, post, library: library) { manifest["place"] = place }
             manifest["platforms"] = [key: Self.clipPlatform(cover: cover != nil)]
             if let schedule {
                 guard schedule > Date().addingTimeInterval(30) else { throw Clip.Failure.late }
@@ -662,7 +654,6 @@ final class PublishRun: ObservableObject, Identifiable {
                 }
             }
             var manifest = Self.manifest(record.id, p, post, c, images: 0)
-            if let place = await Self.sentPlace(p, post, library: library) { manifest["place"] = place }
             manifest["platforms"] = [key: Self.clipPlatform(cover: cover != nil)]
             if let schedule {
                 guard schedule > Date().addingTimeInterval(30) else { throw Clip.Failure.late }
@@ -893,14 +884,10 @@ final class PublishRun: ObservableObject, Identifiable {
             if let albumSpec { s["album"] = albumSpec }
             return s
         }
-        // A 音乐图集 is tagged where the photos were, as any 小红书 of photos.
-        var place: String?
-        if albumSpec != nil, let p = store.project(pid) { place = await Self.sentPlace(p, post, library: library) }
         if local {
             guard let p = store.project(pid) else { return }
             var manifest = Self.manifest(record.id, p, post, c, images: files.count)
             manifest["platforms"] = [key: spec(files.count)]
-            if let place { manifest["place"] = place }
             var stills: [String: URL] = [:]
             var movies: [String: URL] = [:]
             for i in files.indices {
@@ -925,7 +912,6 @@ final class PublishRun: ObservableObject, Identifiable {
             guard let p = store.project(pid) else { return }
             var manifest = Self.manifest(record.id, p, post, c, images: files.count)
             manifest["platforms"] = [key: spec(files.count)]
-            if let place { manifest["place"] = place }
             if let schedule { manifest["schedule"] = ISO8601DateFormatter().string(from: schedule) }
             Self.stamp(&manifest, post)
             Self.stampXHS(&manifest, post, publisher: relay.cfg.publisher ?? DeviceTarget.current)
@@ -984,25 +970,6 @@ final class PublishRun: ObservableObject, Identifiable {
             let others = items.indices.filter { !live.contains($0) }
             await keepCopies(others.map { items[$0] }, indices: others, post: post, store: store, library: library)
         }
-    }
-
-    @MainActor
-    static func sentPlace(_ p: Project, _ post: Post, library: PhotoLibrary) async -> String? {
-        guard post.platform == .xhs || post.platform == .mo else { return nil }
-        let place: String
-        if let set = p.draft(of: post.id)?.place { place = set } else { place = await Self.place(p, post, library: library) }
-        return place.isEmpty ? nil : place
-    }
-
-    @MainActor
-    static func place(_ p: Project, _ post: Post, library: PhotoLibrary) async -> String {
-        let typed = post.isClip ? "" : post.styleNow.manual.location.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !typed.isEmpty { return typed }
-        // A video: where it was shot.
-        for item in (post.clip.map { [$0] } ?? Array(post.ids.prefix(12))).compactMap({ p.item($0) }) {
-            if let area = area(await PhotoInfoCache.shared.info(for: item, library: library).place) { return area }
-        }
-        return ""
     }
 
     /// The place in a reverse-geocoded name, without the country: "中国 青山" → "青山"; nil for a country alone.
@@ -1116,18 +1083,15 @@ final class PublishRun: ObservableObject, Identifiable {
             "images": (0..<images).map { String(format: "%02d.jpg", $0 + 1) },
             "confirm": true,
         ]
-        // A run for checking the whole path (PUBFLOW_DRY_RUN=1 in the environment the app was started with): the 发布机
-        // fills the forms and stops before 发布, whatever the relay is.
-        if ProcessInfo.processInfo.environment["PUBFLOW_DRY_RUN"] == "1" { m["dry"] = true }
+        if let place = p.draft(of: post.id)?.placeForPublishing(on: post.platform) { m["place"] = place }
+        #if PUBFLOW_TESTING
+        if PublisherManifest.requestedDryRun { m["dry"] = true }
+        #endif
         return m
     }
 
     private static func encodeManifest(_ manifest: [String: Any]) throws -> Data {
-        var m = manifest
-        #if DEBUG
-        if DemoSeed.enabled && UserDefaults.standard.bool(forKey: "pfDry") { m["dry"] = true }
-        #endif
-        return try JSONSerialization.data(withJSONObject: m)
+        try JSONSerialization.data(withJSONObject: manifest)
     }
 
     private struct PictureTaskSpec: Sendable {
@@ -1275,15 +1239,14 @@ final class PublishRun: ObservableObject, Identifiable {
     private func renderAndSubmitPhotos(
         items: [PItem], post: Post, store: Store, library: PhotoLibrary, dir: URL, job jid: String,
         relay: Relay, quality: PublishQuality?, renderCache: PublishRenderCache?, pid: UUID,
-        platformKey: String, scheduled: Bool, record: inout PubRecord, placeTask: Task<String?, Never>?,
-        buildManifest: @MainActor (Int, String?) -> [String: Any]
+        platformKey: String, scheduled: Bool, record: inout PubRecord,
+        buildManifest: @MainActor (Int) -> [String: Any]
     ) async throws -> Bool {
         let specs = buildSpecs(items, post: post, store: store, library: library, dir: dir, quality: quality)
         let total = specs.count
         if total == 0 {
             prepared = true
-            let placeVal = await placeTask?.value
-            let manifest = buildManifest(0, placeVal)
+            let manifest = buildManifest(0)
             guard relay.stillPaired else { throw RelayError.removed }
             try await relay.submit(job: jid, manifest: manifest)
             return true
@@ -1385,8 +1348,7 @@ final class PublishRun: ObservableObject, Identifiable {
 
             prepared = true
             phase = .uploading(1, total)
-            let placeVal = await placeTask?.value
-            let manifest = buildManifest(total, placeVal)
+            let manifest = buildManifest(total)
             guard relay.stillPaired else {
                 BackgroundUploader.shared.cancelJob(jid)
                 throw RelayError.removed
@@ -1513,8 +1475,7 @@ final class PublishRun: ObservableObject, Identifiable {
             return false
         }
         if let uploadError { throw uploadError }
-        let placeVal = await placeTask?.value
-        let manifest = buildManifest(total, placeVal)
+        let manifest = buildManifest(total)
         guard relay.stillPaired else { throw RelayError.removed }
         try await relay.submit(job: jid, manifest: manifest)
         return true
@@ -1740,10 +1701,13 @@ struct PublishSheet: View {
     /// 「在这台设备上发」 last picked (kept from one sheet to the next), and 正式发布 on it (not kept: 试运行 every time, in
     /// test builds only; the package people install always posts, `real`).
     @AppStorage("publish.onDevice") private var onDevicePick = false
-    @State private var realPublish = false
+    #if PUBFLOW_TESTING
+    @State private var real = false
+    #else
+    private var real: Bool { true }
+    #endif
     /// Where each post goes, picked on its row: true this device, false a 发布机; none picked, as above.
     @State private var localPick: [UUID: Bool] = [:]
-    private var real: Bool { Build.testing ? realPublish : true }
     @State private var checking = false
     /// What each video of these 发布稿 is, for the line that says what will happen to it.
     @State private var clipFacts: [String: Clip.Facts] = [:]
@@ -1786,12 +1750,13 @@ struct PublishSheet: View {
         }
         .task {
             await machine.refresh(force: true)
-            // Test package: the 试运行 asked for by oneflow://rehearse, pressed once the sheet is up.
-            if Build.testing, !real, let rehearsal = router.rehearsal, list.map(\.id) == [rehearsal], !batch.started {
+            #if PUBFLOW_TESTING
+            if !real, let rehearsal = router.rehearsal, list.map(\.id) == [rehearsal], !batch.started {
                 router.rehearsal = nil
                 try? await Task.sleep(for: .seconds(1))
                 confirm()
             }
+            #endif
         }
         .sheet(item: $loginFor, onDismiss: { Task { await machine.refresh(force: true) } }) {
             LoginSheet(platform: $0.platform, account: $0.account)
@@ -1868,8 +1833,11 @@ struct PublishSheet: View {
     private var confirmLabel: String {
         let timed = list.contains(where: toPublisher) && when != 0
         if list.contains(where: isLocal) {
-            if list.count == 1, let post = list.first { return real ? "发布到" + post.platform.label : "试运行：填好但不发出" }
-            return real ? "发布所选" : "试运行所选"
+            #if PUBFLOW_TESTING
+            if !real { return list.count == 1 ? "试运行：填好但不发出" : "试运行所选" }
+            #endif
+            if list.count == 1, let post = list.first { return "发布到" + post.platform.label }
+            return "发布所选"
         }
         if list.count == 1, let post = list.first {
             let pl = post.platform
@@ -1885,7 +1853,10 @@ struct PublishSheet: View {
         guard batch.done else { return "发布中" }
         if !batch.runs.isEmpty, batch.runs.allSatisfy(\.local) {
             if batch.runs.contains(where: { $0.localResult?.state == .failed || $0.sendError != nil }) { return "发布失败" }
-            return batch.runs.allSatisfy { $0.localResult?.dryRunDone == true } ? "试运行完成" : "已发布"
+            #if PUBFLOW_TESTING
+            if batch.runs.allSatisfy({ $0.localResult?.dryRunDone == true }) { return "试运行完成" }
+            #endif
+            return "已发布"
         }
         // As the batch went (where 朋友圈 went was fixed when 发布 was pressed).
         let moments = batch.runs.first?.momentsToPublisher ?? false
@@ -2365,12 +2336,14 @@ struct PublishSheet: View {
             Section {
                 Button("管理账号和设备…") { if local { showSetup = true } else { openPublisherSettings() } }
             }
-            if Build.testing, local {
+            #if PUBFLOW_TESTING
+            if local {
                 Section {
-                    Toggle("试运行", isOn: Binding(get: { !realPublish }, set: { realPublish = !$0 }))
+                    Toggle("试运行", isOn: Binding(get: { !real }, set: { real = !$0 }))
                         .accessibilityIdentifier("publish-dry")
                 }
             }
+            #endif
         } label: {
             let who = local ? hereName : remoteAccount.flatMap { $0.state == .in ? Machine.title($0) : nil }
             HStack(spacing: 5) {
@@ -2549,10 +2522,10 @@ struct PublishSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     if let why = remoteBlock {
                         Text(why).foregroundStyle(.orange).accessibilityIdentifier("publish-remote-blocked")
-                    } else if let why = momentsByHand {
-                        Text(why).accessibilityIdentifier("publish-cannot")
                     } else if let why = unsendable.first {
                         Text(why)
+                    } else if let why = momentsByHand {
+                        Text(why).accessibilityIdentifier("publish-cannot")
                     } else if let why = liveByDevice {
                         Text(why).accessibilityIdentifier("publish-live-device")
                     } else if let why = momentsByMac {
@@ -3007,7 +2980,7 @@ private struct RunSection: View {
         if run.unconfirmed {
             switch run.way {
             case .icloud?: return "未收到 iCloud 的确认，正在查询结果"
-            case .server?: return "未收到自建服务器的确认，正在查询结果"
+            case .server?: return Way.after("未收到") + "的确认，正在查询结果"
             default: return RelayError.uncertain.localizedDescription
             }
         }
@@ -3019,7 +2992,7 @@ private struct RunSection: View {
             let head: String
             switch run.way {
             case .icloud?: head = "放进 iCloud \(i)/\(n)"
-            case .server?: head = "上传到自建服务器 \(i)/\(n)"
+            case .server?: head = Way.after("上传到") + " \(i)/\(n)"
             case .lan?: head = "传给「\(who)」\(i)/\(n)"
             case nil: head = "上传 \(i)/\(n)"
             }
@@ -3038,7 +3011,7 @@ private struct RunSection: View {
             let prefix: String
             switch run.way {
             case .icloud?: prefix = "放进 iCloud · 视频"
-            case .server?: prefix = "上传到自建服务器 · 视频"
+            case .server?: prefix = Way.after("上传到") + " · 视频"
             case .lan?: prefix = "传给「\(who)」· 视频"
             case nil: prefix = "上传视频"
             }
@@ -3054,7 +3027,7 @@ private struct RunSection: View {
             let leave = Dev.bare == "Mac" ? "可关闭窗口" : "可锁屏离开"
             switch run.way {
             case .icloud?: return "已放进 iCloud，\(leave)"
-            case .server?: return "已交给自建服务器" + (PublisherBook.shared.saved.publishers.count > 1 ? "，由「\(who)」发" : "") + "，\(leave)"
+            case .server?: return Way.after("已交给") + (PublisherBook.shared.saved.publishers.count > 1 ? "，由「\(who)」发" : "") + "，\(leave)"
             case .lan?: return "已传给「\(who)」，\(leave)"
             case nil: return "已接收，\(leave)"
             }
@@ -3113,9 +3086,10 @@ private struct RunSection: View {
     /// `via`: the 发布机 the job went to (`PubRecord.publisher`): 朋友圈 may go to the paired iPad while the rest goes to the Mac.
     private func rowText(_ s: PubPlatform?, _ post: Post, way: Way?, via: String? = nil) -> String {
         guard let s else { return "等待中" }
+        if !Build.testing, s.dryRunDone { return stateText(s) }
         if post.platform == .bili, s.state == .done || s.dryRunDone, let message = s.message { return message }
         let other = via.flatMap { PublisherBook.shared.publisher($0) }.flatMap { $0.id == PublisherBook.shared.current?.id ? nil : $0 }
-        if s.dryRunDone { return other.map { "「\($0.name)」试运行完成" } ?? "试运行完成" }
+        if s.dryRunDone { return (other.map { "「\($0.name)」" } ?? "") + stateText(s) }
         if s.state == .done, let o = other { return "「\(o.name)」" + stateText(s) }
         let who = other?.name ?? machine.name
         let offline = other.map { o in machine.others.first { $0.publisher.id == o.id }?.reading.status == .offline }
@@ -3148,7 +3122,7 @@ private struct RunSection: View {
         case .queued:
             switch way {
             case .icloud?: return "「\(who)」已从 iCloud 领到，排队中"
-            case .server?: return "已交给自建服务器，等「\(who)」来领取"
+            case .server?: return Way.after("已交给") + "，等「\(who)」来领取"
             case .lan?: return "已传给「\(who)」，排队中"
             case nil: return stateText(s.state)
             }

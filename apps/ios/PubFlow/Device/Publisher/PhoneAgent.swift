@@ -34,8 +34,6 @@ final class PhoneAgent {
         var live: [Bool]
         var privately: Bool
         var place = ""
-        /// 小红书's suggested topics too (the post's 带平台推荐话题, `PublisherManifest.Platform.suggest`).
-        var suggest = true
         var times: [String]
         /// The job's pictures as OneFlow saved them (PublishAlbum.fill), in posting order.
         var saved: [String]
@@ -88,10 +86,9 @@ final class PhoneAgent {
         posted = manifest
         job = Job(moments: moments, platform: platform,
                   title: moments ? "" : String(manifest.manifest.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(XHSLiveScript.titleLimit)),
-                  body: moments ? MomentsScript.text(manifest.manifest) : XHSLiveScript.bodyText(manifest.manifest),
+                  body: moments ? MomentsScript.text(manifest.manifest) : manifest.manifest.body.trimmingCharacters(in: .whitespacesAndNewlines),
                   count: count, live: live, privately: privately,
                   place: manifest.manifest.place.trimmingCharacters(in: .whitespacesAndNewlines),
-                  suggest: manifest.manifest.platforms[Platform.xhs.rawValue]?.suggest != false,
                   times: moments ? MomentsScript.savedTimes(saved) : [], saved: saved)
         let started = Date()
         defer { s.record.write("模型总耗时", String(format: "%.1f 秒", Date().timeIntervalSince(started))) }
@@ -117,7 +114,13 @@ final class PhoneAgent {
         if retried > 0 { s.record.write("模型连接重试", "连接在请求中途断开，或中转没有等到端点的回复，重发了 \(retried) 次") }
         if taken || s.cancelled { throw PublishStopped() }
         if let failure { throw failure }
-        if let result { return result }
+        if let result {
+            guard !moments else { return result }
+            let script = XHSLiveScript(s: s)
+            try await script.addTopics(manifest.manifest)
+            let button = try await script.findPostButton(privately: privately)
+            return .stoppedBefore(button.label)
+        }
         switch outcome {
         case .overTurns: throw stop("已到 \(Self.turnLimit) 轮上限，已停止操作。")
         case .failed(let message):
@@ -177,9 +180,6 @@ final class PhoneAgent {
         if !job.moments {
             spec["标题"] = job.title; spec["依次为实况"] = job.live
             if !job.place.isEmpty { spec["地点"] = job.place }
-            spec["推荐话题"] = job.suggest
-                ? "带上：正文填好、照第 4 步点标题再点 Done 收起键盘后，下面那排才有「话题」（Topic）；点它，从列出的话题里点一个和本单内容相符的（像本人自己挑那样按意思看：话题说的就是本单讲的这件事、地方、人或季节才算；只是和标题里某几个字一样、意思不相干的不算，比如「随风飘动的蓝丝带」不带「随风」「飘动」；别的城市、别的人、别的题材、婚纱写真、攻略、好物这类不要；拿不准的不点；按列表顺序取），点完照样收起键盘、再点「话题」挑下一个，最多 5 个；测试、别的题材、节日、科技不要。没有相关的就不点，并用键盘删掉多出来的 #。"
-                : "不带：只放正文里本单自己的话题。"
         }
         if job.moments, job.live.contains(true) { spec["依次为实况"] = job.live }
         // 朋友圈's place as the fixed steps do it (MomentsScript.run): 所在位置 when listed, else the text with 「📍地点」.
@@ -604,7 +604,7 @@ final class PhoneAgent {
                                                         // Read whole without the 📍 line: the prefix check alone would pass it.
                                                         MomentsScript.holds($0, text) && !(inText && MomentsScript.fieldText($0) == job.body.filter { !$0.isWhitespace })
                                                     }
-                                                  : ScreenLabels.xhsBodyField(r).map { job.suggest ? XHSLiveScript.holdsWithTopics($0, job.body) : XHSLiveScript.holds($0, job.body) }) == true
+                                                  : ScreenLabels.xhsBodyField(r).map { XHSLiveScript.holds($0, job.body) }) == true
         var visibilityOK = moments ? Self.momentsVisibilityIs(r, privately: job.privately) : XHSLiveScript(s: s).visibilityIs(r, private: job.privately)
         if !moments, !visibilityOK, onPage {
             // The row's accessibility text can stay on the old choice; this read's own screenshot decides then.

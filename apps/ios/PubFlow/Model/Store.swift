@@ -64,7 +64,13 @@ final class Store: ObservableObject {
         var name = "PubFlow"
         #if DEBUG
         // `-pfScratchStore`: a demo run on a device that has real data (the iPad 发布机) keeps its own projects, apart.
-        if ProcessInfo.processInfo.arguments.contains("-pfScratchStore") { name = "PubFlowScratch" }
+        if ProcessInfo.processInfo.arguments.contains("-pfScratchStore") {
+            if let directory = ProcessInfo.processInfo.environment["PUBFLOW_SCRATCH_DIR"] {
+                self.init(dir: URL(fileURLWithPath: directory, isDirectory: true))
+                return
+            }
+            name = "PubFlowScratch"
+        }
         #endif
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(name, isDirectory: true)
@@ -1512,6 +1518,7 @@ final class Store: ObservableObject {
             if post.isClip && post.platform == .mo { return "朋友圈的文案已复制；要再发，请先创建副本" }
             return post.platform == .mo ? "朋友圈已存入相簿；要再发，请先创建副本" : "\(pl)已发布；要再发，请先创建副本"
         }
+        if let warning = post.bodyCount?.warning { return warning }
         // A 发布稿 of 发布 → 新建 took its photos from the album: there is no project to speak of.
         let place = p.inbox == true ? "相册" : "项目"
         // A video goes out as it is: it must still be in the project (the 发布稿 holds no photos).

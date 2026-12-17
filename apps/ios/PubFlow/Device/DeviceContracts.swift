@@ -94,22 +94,30 @@ struct PublisherManifest: Codable, Sendable {
     var images: [String]
     var platforms: [String: Platform]
     var schedule: String?
-    var dry: Bool
+    #if PUBFLOW_TESTING
+    let dry: Bool
+    static var requestedDryRun: Bool {
+        #if DEBUG
+        if DemoSeed.enabled && UserDefaults.standard.bool(forKey: "pfDry") { return true }
+        #endif
+        return ProcessInfo.processInfo.environment["PUBFLOW_DRY_RUN"] == "1"
+    }
+    #else
+    private let dry: Bool
+    #endif
+
+    static func refusal(for flag: Any?) -> HostFailure? {
+        #if PUBFLOW_TESTING
+        return nil
+        #else
+        guard let flag, flag as? Bool != false else { return nil }
+        return HostFailure(400, "这是测试单，正式版不接")
+        #endif
+    }
+
+    var refusal: HostFailure? { Self.refusal(for: dry) }
 
     enum CodingKeys: String, CodingKey { case id, title, body, tags, place, images, platforms, schedule, dry }
-
-    init(id: String, title: String = "", body: String = "", tags: [String] = [], place: String = "", images: [String],
-         platforms: [String: Platform], schedule: String? = nil, dry: Bool = false) {
-        self.id = id
-        self.title = title
-        self.body = body
-        self.tags = tags
-        self.place = place
-        self.images = images
-        self.platforms = platforms
-        self.schedule = schedule
-        self.dry = dry
-    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -121,7 +129,7 @@ struct PublisherManifest: Codable, Sendable {
         images = try c.decodeIfPresent([String].self, forKey: .images) ?? []
         platforms = try c.decodeIfPresent([String: Platform].self, forKey: .platforms) ?? [:]
         schedule = try c.decodeIfPresent(String.self, forKey: .schedule)
-        dry = try c.decodeIfPresent(Bool.self, forKey: .dry) ?? false
+        dry = c.contains(.dry) && (try? c.decode(Bool.self, forKey: .dry)) != false
     }
 }
 

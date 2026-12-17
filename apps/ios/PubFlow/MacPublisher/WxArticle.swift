@@ -34,7 +34,7 @@ enum WxArticle {
         progress("正在打开公众号")
         try? await AgentBrowser.open(s, "https://mp.weixin.qq.com/")
         var token = ""
-        _ = await poll(20) {
+        _ = await AgentBrowser.poll(20) {
             guard let u = await AgentBrowser.url(s), let r = u.range(of: #"[?&]token=\d+"#, options: .regularExpression) else { return false }
             token = String(u[r].drop { !$0.isNumber })
             return true
@@ -43,7 +43,7 @@ enum WxArticle {
 
         progress("正在打开文章编辑器")
         try? await AgentBrowser.open(s, "https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=77&createType=0&token=\(token)&lang=zh_CN")
-        guard await poll(30, { await js(s, editorsJS)?["n"] as? Int == 2 }) else { return await failed("公众号的文章编辑器没打开，没发") }
+        guard await AgentBrowser.poll(30, { await AgentBrowser.js(s, editorsJS)?["n"] as? Int == 2 }) else { return await failed("公众号的文章编辑器没打开，没发") }
         if await stop() { return Result(state: "failed", message: "已撤回，还没填", cancelled: true) }
 
         func leave(_ why: String, done: Bool = false, cancelled: Bool = false, state: String = "failed") async -> Result {
@@ -51,28 +51,27 @@ enum WxArticle {
         }
 
         progress("正在填标题和正文")
-        let filled = await js(s, fillJS, ["title": title, "blocks": blocks])
+        let filled = await AgentBrowser.js(s, fillJS, ["title": title, "blocks": blocks])
         guard filled?["ok"] as? Bool == true, let want = filled?["want"] as? [[String]] else {
             let why = filled?["why"] as? String
             return await leave("正文填不进公众号编辑器" + (why.map { "（\($0)）" } ?? "") + "，没发")
         }
         var check: [String: Any]?
-        let same = await poll(20) {
-            check = await js(s, checkJS, ["title": title, "want": want])
+        let same = await AgentBrowser.poll(20) {
+            check = await AgentBrowser.js(s, checkJS, ["title": title, "want": want])
             return check?["ok"] as? Bool == true
         }
         guard same else {
             let at = ((check?["diff"] as? [String: Any])?["at"] as? Int).map { "第 \($0 + 1) 段" } ?? "标题"
             return await leave("填进去的正文和稿子对不上（\(at)不一样），没发")
         }
-        let paragraphs = want.count
 
         if !summary.isEmpty {
             progress("正在填摘要")
             _ = await AgentBrowser.run(s, ["fill", "#js_description", summary], timeout: 20)
             _ = await AgentBrowser.run(s, ["press", "Space"], timeout: 10)
             _ = await AgentBrowser.run(s, ["press", "Backspace"], timeout: 10)
-            let got = await js(s, summaryJS)
+            let got = await AgentBrowser.js(s, summaryJS)
             guard got?["value"] as? String == summary, got?["counted"] as? Int == summary.count else {
                 return await leave("摘要没填上，没发")
             }
@@ -91,12 +90,12 @@ enum WxArticle {
             return await failed("没找到页面下方的「发表」按钮，没发")
         }
         var dialog: [String: Any]?
-        let opened = await poll(20) {
-            dialog = await js(s, publishDialogJS)
+        let opened = await AgentBrowser.poll(20) {
+            dialog = await AgentBrowser.js(s, publishDialogJS)
             return dialog?["open"] as? Bool == true
         }
         guard opened else {
-            let other = (await js(s, dialogsJS)?["dialogs"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.first
+            let other = (await AgentBrowser.js(s, dialogsJS)?["dialogs"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.first
             return await leave("发表设置没打开" + (other.map { "（页面说：\($0.prefix(60))）" } ?? "") + "，没发")
         }
 
@@ -104,8 +103,8 @@ enum WxArticle {
         if dialog?["notify"] as? Bool == true {
             progress("正在关掉群发通知")
             _ = await AgentBrowser.run(s, ["click", "[data-oneflow=\"publish-dialog\"] .mass_send__notify .weui-desktop-switch__box"], timeout: 20)
-            _ = await poll(6) {
-                dialog = await js(s, publishDialogJS)
+            _ = await AgentBrowser.poll(6) {
+                dialog = await AgentBrowser.js(s, publishDialogJS)
                 return dialog?["notify"] as? Bool == false
             }
         }
@@ -113,9 +112,10 @@ enum WxArticle {
             && dialog?["groups"] as? Bool == false && dialog?["schedule"] as? Bool == false
         await shot("notify-off")
         guard quiet else { return await leave("没能确认「群发通知」已关掉，没点发表", state: "needs_user") }
-        let filledSay = "标题、正文 \(paragraphs) 段逐段核对一致" + (cover == nil ? "" : "、封面") + (summary.isEmpty ? "" : "、摘要") + "已填，群发通知已关"
-
+        #if PUBFLOW_TESTING
+        let filledSay = "标题、正文 \(want.count) 段逐段核对一致" + (cover == nil ? "" : "、封面") + (summary.isEmpty ? "" : "、摘要") + "已填，群发通知已关"
         if !live { return await leave("试运行，\(filledSay)，停在「发表」前。", done: true) }
+        #endif
         if await stop() { return await leave("已撤回", cancelled: true) }
 
         // The one press.
@@ -153,28 +153,28 @@ enum WxArticle {
                          visible: false, jsClick: true, first: true) else {
             return "没找到封面的「从图片库选择」"
         }
-        guard await poll(15, { await mark(s, "input[type=file]", within: "选择图片", name: "cover-file", visible: false) }) else {
+        guard await AgentBrowser.poll(15, { await mark(s, "input[type=file]", within: "选择图片", name: "cover-file", visible: false) }) else {
             return "选图片的框没打开"
         }
         let up = await AgentBrowser.run(s, ["upload", "[data-oneflow=\"cover-file\"]", file.path], timeout: 90)
         if !up.ok { return "封面没传上去" }
         var picked: [String: Any]?
-        let ready = await poll(60) {
-            picked = await js(s, pickerJS, ["name": file.lastPathComponent])
+        let ready = await AgentBrowser.poll(60) {
+            picked = await AgentBrowser.js(s, pickerJS, ["name": file.lastPathComponent])
             return picked?["ready"] as? Bool == true
         }
         guard ready else { return "封面传上去后没选中" }
         guard await mark(s, "button", text: "下一步", within: "选择图片", name: "cover-next", visible: false, jsClick: true) else {
             return "选图片的框里没找到「下一步」"
         }
-        guard await poll(30, { await js(s, cropReadyJS)?["ready"] as? Bool == true }) else {
+        guard await AgentBrowser.poll(30, { await AgentBrowser.js(s, cropReadyJS)?["ready"] as? Bool == true }) else {
             return "封面裁剪框没打开或图没载入"
         }
         try? await Task.sleep(for: .seconds(1))
         guard await mark(s, "button", text: "确认", within: "编辑封面", name: "cover-ok", visible: false, jsClick: true) else {
             return "封面裁剪框里没找到「确认」"
         }
-        guard await poll(30, { await js(s, coverSetJS)?["set"] as? Bool == true }) else { return "封面没设上" }
+        guard await AgentBrowser.poll(30, { await AgentBrowser.js(s, coverSetJS)?["set"] as? Bool == true }) else { return "封面没设上" }
         return nil
     }
 
@@ -192,7 +192,7 @@ enum WxArticle {
         var sent: Data?, cutAt = Date.distantPast
         while Date().timeIntervalSince(start) < (scanning ? 660 : 90) {
             try? await Task.sleep(for: .seconds(2))
-            guard let page = await js(s, dialogsJS) else { continue }
+            guard let page = await AgentBrowser.js(s, dialogsJS) else { continue }
             if page["editor"] as? Bool == false { return nil }
             let dialogs = page["dialogs"] as? [[String: Any]] ?? []
             let texts = dialogs.map { ($0["title"] as? String ?? "") + " " + ($0["text"] as? String ?? "") }
@@ -257,7 +257,7 @@ enum WxArticle {
     }
 
     static func cutCode(_ s: AgentBrowser.Session) async -> Data? {
-        guard let c = await js(s, scanCodeJS), let x = c["x"] as? Double, let y = c["y"] as? Double,
+        guard let c = await AgentBrowser.js(s, scanCodeJS), let x = c["x"] as? Double, let y = c["y"] as? Double,
               let w = c["width"] as? Double, let h = c["height"] as? Double, w >= 80 else { return nil }
         return try? await AgentBrowser.clip(s, rect: CGRect(x: x - 12, y: y - 12, width: w + 24, height: h + 24), scale: 1)
     }
@@ -282,10 +282,10 @@ enum WxArticle {
     /// (after a scan it can sit at 发表中 a while).
     private static func record(_ s: AgentBrowser.Session, token: String, title: String) async -> String? {
         var url: String?
-        _ = await poll(180, every: 10) {
+        _ = await AgentBrowser.poll(180, every: 10) {
             try? await AgentBrowser.open(s, "https://mp.weixin.qq.com/cgi-bin/appmsgpublish?sub=list&begin=0&count=10&token=\(token)&lang=zh_CN")
             try? await Task.sleep(for: .seconds(3))
-            let r = await js(s, recordJS, ["title": title])
+            let r = await AgentBrowser.js(s, recordJS, ["title": title])
             if let u = r?["url"] as? String, u.range(of: #"^https://mp\.weixin\.qq\.com/s[/?]"#, options: .regularExpression) != nil { url = u }
             return url != nil
         }
@@ -303,18 +303,18 @@ enum WxArticle {
         var tidy = "草稿箱里可能留着这一篇的草稿。"
         if let id {
             try? await AgentBrowser.open(s, "https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token=\(token)&lang=zh_CN")
-            if await poll(15, { await js(s, draftJS, ["id": id, "title": title, "step": "find"])?["n"] as? Int == 1 }) {
+            if await AgentBrowser.poll(15, { await AgentBrowser.js(s, draftJS, ["id": id, "title": title, "step": "find"])?["n"] as? Int == 1 }) {
                 _ = await AgentBrowser.run(s, ["hover", "[data-oneflow=\"draft\"]"], timeout: 15)
                 try? await Task.sleep(for: .seconds(1))
-                if await js(s, draftJS, ["id": id, "title": title, "step": "trash"])?["ok"] as? Bool == true {
+                if await AgentBrowser.js(s, draftJS, ["id": id, "title": title, "step": "trash"])?["ok"] as? Bool == true {
                     _ = await AgentBrowser.run(s, ["click", "[data-oneflow=\"draft-trash\"]"], timeout: 15)
                     try? await Task.sleep(for: .seconds(1.5))
-                    if await js(s, draftJS, ["id": id, "title": title, "step": "confirm"])?["ok"] as? Bool == true {
+                    if await AgentBrowser.js(s, draftJS, ["id": id, "title": title, "step": "confirm"])?["ok"] as? Bool == true {
                         _ = await AgentBrowser.run(s, ["click", "[data-oneflow=\"draft-confirm\"]"], timeout: 15)
                         try? await Task.sleep(for: .seconds(2.5))
                         try? await AgentBrowser.open(s, "https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token=\(token)&lang=zh_CN")
                         try? await Task.sleep(for: .seconds(3))
-                        if await js(s, draftJS, ["id": id, "title": title, "step": "find"])?["n"] as? Int == 0 { tidy = "这一篇的草稿已删掉。" }
+                        if await AgentBrowser.js(s, draftJS, ["id": id, "title": title, "step": "find"])?["n"] as? Int == 0 { tidy = "这一篇的草稿已删掉。" }
                     }
                 }
             }
@@ -329,24 +329,6 @@ enum WxArticle {
 
     // MARK: Helpers
 
-    /// Asks `check` every `every` seconds for up to `seconds`.
-    private static func poll(_ seconds: Double, every: Double = 1, _ check: () async -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(seconds)
-        repeat {
-            if await check() { return true }
-            try? await Task.sleep(for: .seconds(every))
-        } while Date() < end
-        return false
-    }
-
-    /// Runs one of the scripts below with `args`; they answer JSON text.
-    private static func js(_ s: AgentBrowser.Session, _ script: String, _ args: [String: Any] = [:]) async -> [String: Any]? {
-        guard let data = try? JSONSerialization.data(withJSONObject: args), let json = String(data: data, encoding: .utf8),
-              let r = try? await AgentBrowser.eval(s, script.replacingOccurrences(of: "__ARGS__", with: json)) else { return nil }
-        if let t = r as? String { return (try? JSONSerialization.jsonObject(with: Data(t.utf8))) as? [String: Any] }
-        return r as? [String: Any]
-    }
-
     /// Marks the one element matching `selector` (and `text`, inside a shown `scope` or the dialog titled `within`) as
     /// `name` for a click by selector; `jsClick` clicks it in the page (a hidden menu's link, a button below the fold of a
     /// tall dialog).
@@ -357,7 +339,7 @@ enum WxArticle {
         if let text { args["text"] = text }
         if let scope { args["scope"] = scope }
         if let within { args["within"] = within }
-        return await js(s, markJS, args)?["ok"] as? Bool == true
+        return await AgentBrowser.js(s, markJS, args)?["ok"] as? Bool == true
     }
 
     // MARK: Scripts

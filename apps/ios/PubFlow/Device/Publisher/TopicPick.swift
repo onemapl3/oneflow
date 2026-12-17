@@ -15,8 +15,22 @@ enum TopicPick {
         var errorDescription: String? { "模型 \(Int(TopicPick.seconds)) 秒没有回复" }
     }
 
-    /// There is a model to ask on this device (an endpoint with its token, or the ChatGPT sign-in).
-    @MainActor static var available: Bool { SubscriptionModels.shared.available }
+    /// There is a model to ask on this device (an endpoint with its token, or the ChatGPT sign-in; on the Mac 发布机 also
+    /// Codex's sign-in on that Mac, as `MacBrain`).
+    @MainActor static var available: Bool {
+        #if targetEnvironment(macCatalyst)
+        if MacBrain.codexToken() != nil { return true }
+        #endif
+        return SubscriptionModels.shared.available
+    }
+
+    /// The post in words: all the model is told of it.
+    struct Words {
+        var title: String
+        var body: String
+        var tags: [String]
+        var place: String
+    }
 
     static func bare(_ s: String) -> String {
         String(s.drop { $0 == "#" || $0 == "＃" }.filter { !$0.isWhitespace }).lowercased()
@@ -34,7 +48,7 @@ enum TopicPick {
     }
 
     /// What the model is told of the post and the list: words only.
-    static func request(_ m: PublisherManifest, listed: [String]) -> String {
+    static func request(_ m: Words, listed: [String]) -> String {
         var lines = ["标题：" + m.title, "正文：" + m.body]
         if !m.tags.isEmpty { lines.append("帖子自己的话题：" + m.tags.joined(separator: "、")) }
         if !m.place.isEmpty { lines.append("地点：" + m.place) }
@@ -42,11 +56,17 @@ enum TopicPick {
     }
 
     /// One ask: what to take of `listed` and what to look for, `room` at most in all, none of the post's own.
-    @MainActor static func ask(_ m: PublisherManifest, listed: [String], room: Int) async throws -> Answer {
+    @MainActor static func ask(_ m: Words, listed: [String], room: Int) async throws -> Answer {
         let instructions = rules(room), input = request(m, listed: listed)
         let text = try await withThrowingTaskGroup(of: String.self) { group in
             group.addTask { @MainActor in
                 let models = SubscriptionModels.shared
+                #if targetEnvironment(macCatalyst)
+                if !models.available {
+                    return try await MacBrain.write(instructions: instructions + "\n只输出一个 JSON 对象：{\"picks\": [...], \"search\": [...]}",
+                                                    input: input).text
+                }
+                #endif
                 let model = try await models.generationModel()
                 let list = ["type": "array", "items": ["type": "string"]] as [String: Any]
                 return try await models.response(model: model, instructions: instructions,
@@ -76,4 +96,8 @@ enum TopicPick {
         let keep = Array(picks.prefix(room))
         return Answer(picks: keep, search: Array(search.prefix(room - keep.count)))
     }
+}
+
+extension TopicPick.Words {
+    init(_ m: PublisherManifest) { self.init(title: m.title, body: m.body, tags: m.tags, place: m.place) }
 }

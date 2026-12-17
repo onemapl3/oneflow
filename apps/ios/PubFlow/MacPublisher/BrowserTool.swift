@@ -7,6 +7,7 @@ import Foundation
 /// logout / delete controls are refused and said so.
 final class BrowserTool: @unchecked Sendable {
     let session: AgentBrowser.Session
+    @MainActor var attemptedRecommendations: [String] = []
     /// Fill only: the final buttons are refused.
     let fillOnly: Bool
     /// Where screenshots the model asks for are kept (the job's folder).
@@ -22,14 +23,18 @@ final class BrowserTool: @unchecked Sendable {
     private var names: [String: String] = [:]
     private let lock = NSLock()
 
+    #if PUBFLOW_TESTING
     /// A 试运行's 收尾 (WebPublish.tidyUp): discarding what the platform kept of this post (放弃, 删除) may be clicked;
     /// final buttons, saving, logging out and emptying a whole box still may not.
     let tidying: Bool
+    #endif
 
     init(session: AgentBrowser.Session, fillOnly: Bool, tidying: Bool = false, folder: URL, files: [URL]) {
         self.session = session
         self.fillOnly = fillOnly
+        #if PUBFLOW_TESTING
         self.tidying = tidying
+        #endif
         self.folder = folder
         self.files = Set(files.map(\.path))
     }
@@ -169,14 +174,21 @@ final class BrowserTool: @unchecked Sendable {
         return note(args, text, error: false)
     }
 
+    #if PUBFLOW_TESTING
     /// While tidying: the final buttons and saving as above, logging out or switching accounts, and anything that empties
     /// more than one thing at once.
     static let forbiddenWhileTidying = try! NSRegularExpression(pattern:
         "^(发布|发表|立即发布|立即投稿|投稿|发帖|全部发帖|发推|回复|发送|群发|定时发表|保存并群发|Post|Post all|Tweet|Reply|Publish|Submit|保存为草稿|保存草稿|存草稿|暂存离开|继续编辑)$|退出|登出|Log ?out|Sign out|注销|切换账号|解绑|Remove account|清空|全部删除|批量|Delete all")
 
+    #endif
+
     private func matches(_ label: String) -> Bool {
         let s = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if PUBFLOW_TESTING
         let rule = tidying ? Self.forbiddenWhileTidying : Self.forbidden
+        #else
+        let rule = Self.forbidden
+        #endif
         return rule.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
     }
 
@@ -202,9 +214,11 @@ final class BrowserTool: @unchecked Sendable {
 
     private func refuse(_ args: [String], _ label: String) -> (text: String, jpeg: Data?, isError: Bool) {
         lock.withLock { refused += 1 }
+        #if PUBFLOW_TESTING
         if tidying {
             return note(args, "已拒绝：「\(label)」是最终按钮、保存、退出或一次清掉多份的按钮。收尾只放弃或删掉这一单自己的东西，不要点它。", error: true)
         }
+        #endif
         return note(args, "已拒绝：「\(label)」是最终按钮或退出、删除类按钮。这次只填写，不要点它；填好就停下并按要求回报。", error: true)
     }
 

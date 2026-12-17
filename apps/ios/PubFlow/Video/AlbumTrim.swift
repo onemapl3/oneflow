@@ -38,6 +38,9 @@ final class AlbumPreview: ObservableObject {
     var running: Set<Int> = []
     private(set) var range: ClosedRange<Double> = 0...0
     private let player = AVPlayer()
+    #if targetEnvironment(macCatalyst)
+    private var activity: MacPreviewActivity?
+    #endif
     private var url: URL?
     private var observer: Any?
     private var ended: NSObjectProtocol?
@@ -45,6 +48,9 @@ final class AlbumPreview: ObservableObject {
     private var shown = 0.0
 
     init() {
+        #if targetEnvironment(macCatalyst)
+        activity = MacPreviewActivity { [weak self] in self?.pause() }
+        #endif
         player.isMuted = SimQuiet.muteOutput
         player.actionAtItemEnd = .pause
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
@@ -82,6 +88,9 @@ final class AlbumPreview: ObservableObject {
 
     /// Plays the song from `t`; `restart`: the photos from the first (as it will be seen).
     func play(from t: Double, restart: Bool) {
+        #if targetEnvironment(macCatalyst)
+        guard activity?.active == true else { return }
+        #endif
         guard url != nil else { return }
         if restart {
             page = 0

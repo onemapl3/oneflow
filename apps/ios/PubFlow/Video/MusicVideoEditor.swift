@@ -129,9 +129,10 @@ struct MusicVideoEditor: View {
         }
         .onAppear {
             session.hold(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                if !session.playing && !session.timeline.clips.isEmpty { session.togglePlay() }
-            }
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled && !session.playing && !session.timeline.clips.isEmpty { session.togglePlay() }
         }
         .onDisappear {
             session.pause()
@@ -1222,6 +1223,7 @@ struct SongPicker: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .macSheetFit()
             .modifier(SongSearch(on: searching, query: $query))
             .navigationTitle("选择音乐")
             .navigationBarTitleDisplayMode(.inline)

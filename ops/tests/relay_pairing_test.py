@@ -580,8 +580,8 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(json.loads(fp.read_text())["platforms"]["xhs"]["message"], OFFLINE)
 
     def test_what_a_job_keeps(self):
-        """The relay keeps a post's files only while they are needed (12-12, the owner: 「发出去的稿 30 分钟后从服务器删
-        （你设备上的原件不动）」; OFFICIAL-RELAY-PLAN 存什么、不存什么): 30 minutes after every platform has its result (or it
+        """The relay keeps a post's files only while they are needed (发出去的稿 30 分钟后从服务器删，
+        设备上的原件不动): 30 minutes after every platform has its result (or it
         was taken back), a day when some platform did not go out, 2 days once due when its 发布机 never takes it (it fails, so
         nothing claims a job without files); a scheduled one until it is due; an upload never handed in 12 hours; what became
         of a job 30 days. A post can be set at most 7 days ahead. The phone reads a job without files as before."""
@@ -672,7 +672,7 @@ class RelayTest(unittest.TestCase):
         self.assertIn("7 天", body["error"])
 
     def test_starts_results_and_sending_again(self):
-        """Nothing goes out twice (Codex review 12-01): a start is taken only for a job still the Mac's (not one the
+        """Nothing goes out twice: a start is taken only for a job still the Mac's (not one the
         deadlines gave up, the phone told 「没发出去，可以重发」); a late result counts for a platform that did start; the
         same phone sending a job again is told it is in; taking back twice or after the end is said as such; a Mac
         reporting in after a long silence settles what was overdue first."""

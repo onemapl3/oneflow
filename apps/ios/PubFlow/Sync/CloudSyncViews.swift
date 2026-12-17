@@ -7,7 +7,7 @@ struct CloudSyncSection: View {
 
     var body: some View {
         Section {
-            ForEach(OffNetworkRoute.allCases) { r in
+            ForEach(OffNetworkRoute.choices) { r in
                 RouteOptionRow(route: r, selected: cloud.effective == r) { cloud.choose(r) }
             }
             RouteStatusView(status: checker.status)
@@ -23,7 +23,7 @@ struct CloudSyncSection: View {
 
 }
 
-/// An option of the two: the title, what it is and what has to be ready in small print, and whether it is the one chosen.
+/// An option of the three: the title, what it is and what has to be ready in small print, and whether it is the one chosen.
 struct RouteOptionRow: View {
     let route: OffNetworkRoute
     let selected: Bool
@@ -76,7 +76,7 @@ struct RouteStatusView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("route-state")
         case .ok(let text):
-            Text(text)
+            Self.said(text)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("route-state")
@@ -89,6 +89,15 @@ struct RouteStatusView: View {
                 if let fix { RouteFixButton(fix: fix, before: before) }
             }
         }
+    }
+}
+
+extension RouteStatusView {
+    /// 「已连接」 at its start in 青瓷 (UI-SPEC 状态色), the rest as it is.
+    static func said(_ text: String) -> Text {
+        let lead = "已连接"
+        guard text.hasPrefix(lead) else { return Text(text) }
+        return Text(lead).foregroundStyle(PF.ok) + Text(text.dropFirst(lead.count))
     }
 }
 
@@ -116,9 +125,10 @@ struct RouteFixButton: View {
     }
 }
 
-/// 设置引导: brought to the person when the first 发布机 is paired, and from 设置 and the 发布 page. It says in a sentence or two
-/// where a 发布稿 goes when the 发布机 is not on the same Wi-Fi network, has them choose one of two, and looks at the one chosen
-/// at once. A person with no server of their own is pointed to iCloud 同步.
+/// 设置引导, in a build without the official relay (one with it asks on the first page, `WelcomeView`, and shows 设置 →
+/// 传送方式 for this, `TransportSheet`): brought to the person when the first 发布机 is paired, and from 设置 and the 发布 page.
+/// It says in a sentence or two where a 发布稿 goes when the 发布机 is not on the same Wi-Fi network, has them choose one of
+/// two, and looks at the one chosen at once. A person with no server of their own is pointed to iCloud 同步.
 struct RouteGuideView: View {
     @ObservedObject private var cloud = CloudSync.shared
     @ObservedObject private var checker = RouteChecker.shared
@@ -128,6 +138,7 @@ struct RouteGuideView: View {
     /// Why it was opened, when it was opened from a post a 发布机 did not come for.
     @State private var note = AppObjects.router?.guideNote
 
+    /// A server of the person's own is paired already (or one is built in).
     private var hasServer: Bool {
         book.saved.publishers.contains { $0.isServer || $0.twin != nil } || (book.saved.publishers.isEmpty && Relay.builtIn != nil)
     }
@@ -150,8 +161,8 @@ struct RouteGuideView: View {
                 }
                 .font(.subheadline)
                 Section {
-                    ForEach(OffNetworkRoute.allCases) { r in
-                        RouteOptionRow(route: r, selected: draft == r, recommended: r == .icloud && !hasServer) {
+                    ForEach(OffNetworkRoute.choices) { r in
+                        RouteOptionRow(route: r, selected: draft == r, recommended: r == OffNetworkRoute.recommended && !hasServer) {
                             draft = r
                             Task { await checker.check(r) }
                         }
@@ -161,7 +172,7 @@ struct RouteGuideView: View {
                 } footer: {
                     if !hasServer { Text("没有自己的服务器时，推荐选择 iCloud 同步。") }
                 }
-                if draft != nil {
+                if draft != nil, checker.status != .none {
                     Section {
                         RouteStatusView(status: checker.status, before: { dismiss() })
                         if checker.status.isProblem {

@@ -1,0 +1,13 @@
+[Unit]
+Description=OneFlow official relay: the month's network transfer against the plan's allowance
+
+[Service]
+Type=oneshot
+# Your plan's monthly transfer (GB), and when the machine was made (UTC; its first month is prorated from then).
+Environment=PUBFLOW_ALLOWANCE_GB=1000
+Environment=PUBFLOW_SINCE=2027-01-01T00:00:00Z
+# The doors stopped at 98%: Caddy on the machine's own address, and the Cloudflare tunnel (oneflow-tunnel.service).
+Environment="PUBFLOW_STOP_UNITS=caddy oneflow-tunnel"
+# A provider that bills only what goes out: PUBFLOW_COUNT=out. Other services on the machine: PUBFLOW_NET_CARDS=<card>.
+StateDirectory=pubflow-traffic
+ExecStart=/usr/bin/python3 /opt/pubflow/relay/traffic_guard.py

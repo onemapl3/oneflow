@@ -40,6 +40,7 @@ struct RelayWork: Codable {
     }
 
     func media() throws -> [String] {
+        if let refusal = manifest.refusal { throw refusal }
         let platforms = manifest.platforms
         guard !platforms.isEmpty, platforms.allSatisfy({ key, spec in
             (key == "mo" || key == "xhs") && (spec.mode == "live" || spec.mode == "images")

@@ -23,6 +23,8 @@ final class SpaceSync: ObservableObject {
         var relayURL: URL
         var deviceName: String
         var deviceKind: String
+        /// Signed in with Apple (the official relay): its 发布机 come to this device by themselves.
+        var apple: Bool? = nil
     }
 
     struct DownloadOutcome: Sendable {
@@ -67,8 +69,14 @@ final class SpaceSync: ObservableObject {
     private var needsReflush: Set<UUID> = []
     private var started = false
     private var enrolling = false
+    private var takingPublishers = false
 
     private static let tokenAccount = "space.member.token"
+    /// Which space and which member this device is (`SavedIdentity`), and the device key it signs in with: in the Keychain
+    /// with the token, so the App deleted and put back finds its space again. Before that they were in the App's
+    /// own files (space-member.json, UserDefaults), gone with the App; read once from there and moved.
+    private static let identityAccount = "space.member.identity"
+    private static let deviceKeyAccount = "space.deviceKey"
 
     private static var appSupportFolder: URL? {
         #if DEBUG
@@ -277,9 +285,13 @@ final class SpaceSync: ObservableObject {
         #if DEBUG
         if Self.hasSpaceTestArgs { return }
         #endif
-        guard let file = Self.identityFile,
-              let data = try? Data(contentsOf: file),
-              let saved = try? JSONDecoder().decode(SavedIdentity.self, from: data),
+        if PublisherKeychain.token(Self.identityAccount) == nil, let file = Self.identityFile, let data = try? Data(contentsOf: file),
+           (try? JSONDecoder().decode(SavedIdentity.self, from: data)) != nil,
+           PublisherKeychain.set(String(decoding: data, as: UTF8.self), for: Self.identityAccount) {
+            try? FileManager.default.removeItem(at: file)
+        }
+        guard let kept = PublisherKeychain.token(Self.identityAccount),
+              let saved = try? JSONDecoder().decode(SavedIdentity.self, from: Data(kept.utf8)),
               let token = PublisherKeychain.token(Self.tokenAccount), !token.isEmpty else { return }
         // A simulator that joined a real Space before this guard (`ensureEnrolled`) does not go back into it.
         if Self.onSimulator && !Self.isLoopback(saved.relayURL) { return }
@@ -294,9 +306,8 @@ final class SpaceSync: ObservableObject {
         if Self.hasSpaceTestArgs { return }
         #endif
         _ = PublisherKeychain.set(token, for: Self.tokenAccount)
-        if let file = Self.identityFile, let data = try? JSONEncoder().encode(id) {
-            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: file, options: .atomic)
+        if let data = try? JSONEncoder().encode(id) {
+            _ = PublisherKeychain.set(String(decoding: data, as: UTF8.self), for: Self.identityAccount)
         }
     }
 
@@ -308,7 +319,32 @@ final class SpaceSync: ObservableObject {
         unreachableOrigins = [:]
         clearPendingEdits()
         PublisherKeychain.remove(Self.tokenAccount)
+        PublisherKeychain.remove(Self.identityAccount)
         if let file = Self.identityFile { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// The space this device signed in to with Apple on the official relay, if that is the one it is in.
+    var officialIdentity: SavedIdentity? {
+        guard let id = identity, id.apple == true, OfficialRelay.isOfficial(id.relayURL) else { return nil }
+        return id
+    }
+
+    var officialClient: SpaceClient? { officialIdentity == nil ? nil : serverClient }
+
+    /// Into the space of an Apple account on the official relay (`OfficialAccount.signIn`): this device's membership there
+    /// replaces any it had. The device key is the same as before, so signing in again is the same device.
+    func signIn(relay: URL, apple: [String: String]) async throws {
+        let res = try await SpaceClient.signIn(baseURL: relay, apple: apple, name: selfDeviceName, kind: selfDeviceKind,
+                                               deviceKey: Self.persistedDeviceKey())
+        guard let token = res.token, !token.isEmpty else { throw SpaceClient.SpaceError.badResponse }
+        if identity != nil { resetMembership() }
+        saveIdentity(SavedIdentity(spaceID: res.space.id, spaceName: res.space.name, memberID: res.member.id,
+                                   deviceKey: Self.persistedDeviceKey(), relayURL: relay, deviceName: res.member.name,
+                                   deviceKind: res.member.kind, apple: true), token: token)
+        if let k = res.lanKey, !k.isEmpty { lanKey = k }
+        serverReachable = true
+        lastError = nil
+        SpaceOriginService.shared.configure(store: store, library: AppObjects.library)
     }
 
     func clearPendingEdits() {
@@ -363,6 +399,8 @@ final class SpaceSync: ObservableObject {
         }
         if DemoSeed.enabled { return false }
         #endif
+        // The official relay is joined by signing in with Apple, never by itself (`signIn`).
+        if CloudSync.shared.route == .official { return false }
 
         if Self.onSimulator { return false }
         guard Bundle.main.bundleIdentifier == Self.ownBundleID else { return false }
@@ -440,11 +478,12 @@ final class SpaceSync: ObservableObject {
     }
 
     private static func persistedDeviceKey() -> String {
-        let key = "oneflow.space.deviceKey"
-        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty { return existing }
-        let fresh = UUID().uuidString.lowercased()
-        UserDefaults.standard.set(fresh, forKey: key)
-        return fresh
+        if let kept = PublisherKeychain.token(deviceKeyAccount), !kept.isEmpty { return kept }
+        let old = "oneflow.space.deviceKey"
+        let key = UserDefaults.standard.string(forKey: old).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString.lowercased()
+        if PublisherKeychain.set(key, for: deviceKeyAccount) { UserDefaults.standard.removeObject(forKey: old) }
+        else { UserDefaults.standard.set(key, forKey: old) }
+        return key
     }
 
     // MARK: - Space Invites (1-scan add new device to Space)
@@ -519,6 +558,10 @@ final class SpaceSync: ObservableObject {
             devices = devResp.devices
             publishers = devResp.publishers
             lastSync = Date()
+            if let official = officialIdentity {
+                OfficialAccount.shared.took(devResp.quota)
+                await takeSpacePublishers(devResp.publishers, of: official, client: client)
+            }
 
             // Clear temporary unresponsive flags once the server marks the device offline,
             // reports a newer heartbeat `lastSeen`, or the grace period expires.
@@ -613,6 +656,31 @@ final class SpaceSync: ObservableObject {
         }
         if let id = identity {
             await MarkSync.shared.sync(store: store, client: client, space: id.relayURL.absoluteString + "|" + id.spaceID)
+        }
+    }
+
+    /// Signed in with Apple: every 发布机 of the space is in this device's 发布机 list with no pairing (each gets its own key
+    /// for this device), and one taken out of the space goes from it. This device's own 发布机 is not one to send to.
+    private func takeSpacePublishers(_ list: [SpacePublisherInfo], of id: SavedIdentity, client: SpaceClient) async {
+        // One at a time: a key asked for again revokes the one before, so two refreshes at once (signing in, the check of
+        // the way, the loop) would leave the 发布机 with a dead key.
+        guard !takingPublishers else { return }
+        takingPublishers = true
+        defer { takingPublishers = false }
+        let book = PublisherBook.shared
+        var own: String?
+        #if targetEnvironment(macCatalyst)
+        own = RelayIdentity.spaceOpened()?.publisher
+        #endif
+        let wanted = list.filter { $0.id != own }
+        for p in book.saved.publishers where OfficialRelay.isOfficial(p.relay) && !wanted.contains(where: { $0.id == p.publisher }) {
+            book.remove(p.id)
+        }
+        for p in wanted where book.publisher(PairedPublisher.key(relay: id.relayURL, publisher: p.id)) == nil {
+            guard let key = try? await client.publisherKey(p.id) else { continue }
+            let paired = PairedPublisher(publisher: p.id, name: p.name, relay: id.relayURL, device: key.device.id,
+                                         deviceName: id.deviceName, paired: Date(), kind: p.kind)
+            book.add(paired, token: key.token, lead: false)
         }
     }
 
@@ -984,9 +1052,10 @@ final class SpaceSync: ObservableObject {
         let way: Way = lan != nil ? .lan : .server
         let originLabel = originName(for: origin.memberID)
         let transferTag = UUID().uuidString
+        let meter = OriginalTransferMeter(items: items)
         activeTransfer = ActiveTransferInfo(
             id: transferTag, originName: originLabel, way: way, kind: .original,
-            doneCount: 0, totalCount: items.count, bytesDone: 0, bytesTotal: 0, bytesPerSec: 0
+            doneCount: 0, totalCount: items.count, bytesDone: 0, bytesTotal: meter.total, bytesPerSec: 0
         )
         defer {
             if activeTransfer?.id == transferTag { activeTransfer = nil }
@@ -996,33 +1065,73 @@ final class SpaceSync: ObservableObject {
         try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workDir) }
 
+        struct ResultFile: Sendable {
+            let filename: String?
+            let bytes: Int64
+            let error: String?
+            /// The origin itself did not deliver (offline, no answer, its card out): the ones not begun are not tried.
+            var originDown = false
+        }
+        var fetched = Array<ResultFile?>(repeating: nil, count: items.count)
+        var originDown: String?
+        await withTaskGroup(of: (Int, ResultFile).self) { group in
+            var next = 0
+            func enqueue(_ idx: Int) {
+                let item = items[idx]
+                let defaultExt = item.isVideo ? "mp4" : "jpg"
+                let rawName = item.remote?.filename ?? "OneFlow-\(idx + 1).\(defaultExt)"
+                let safeName = rawName.replacingOccurrences(of: "/", with: "_")
+                let dst = workDir.appendingPathComponent("\(idx)-\(safeName)")
+                group.addTask {
+                    do {
+                        let (name, bytes) = try await self.fetchOriginalFile(
+                            originMemberID: origin.memberID, projectID: project.id, item: item,
+                            defaultFilename: safeName, to: dst, lan: lan, server: server,
+                            transferTag: transferTag, doneIndex: idx, totalCount: items.count,
+                            progress: { done, total in
+                                meter.update(itemID: item.id, done: done, total: total)
+                                let snapshot = meter.snapshot
+                                await self.updateOriginalProgress(transferTag, snapshot: snapshot)
+                            }
+                        )
+                        return (idx, ResultFile(filename: name, bytes: bytes, error: nil))
+                    } catch {
+                        let down: Bool
+                        switch error as? SpaceClient.SpaceError {
+                        case .timeout, .originOffline, .originUnreachable, .volumeUnmounted: down = true
+                        default: down = false
+                        }
+                        return (idx, ResultFile(filename: nil, bytes: 0, error: error.localizedDescription, originDown: down))
+                    }
+                }
+            }
+            // An origin that does not deliver ends the save after the ones under way, not after every photo has waited its
+            // own minutes.
+            while next < min(4, items.count) { enqueue(next); next += 1 }
+            for await (idx, file) in group {
+                fetched[idx] = file
+                if file.originDown { originDown = originDown ?? file.error }
+                if originDown == nil, next < items.count { enqueue(next); next += 1 }
+            }
+        }
         for (idx, item) in items.enumerated() {
-            if Task.isCancelled { break }
+            guard !Task.isCancelled else { break }
+            guard let file = fetched[idx], let actualName = file.filename else {
+                outcome.failed += 1
+                outcome.errorMessage = fetched[idx]?.error ?? originDown ?? "原片获取已取消"
+                continue
+            }
             let defaultExt = item.isVideo ? "mp4" : "jpg"
             let rawName = item.remote?.filename ?? "OneFlow-\(idx + 1).\(defaultExt)"
             let safeName = rawName.replacingOccurrences(of: "/", with: "_")
-            let dst = workDir.appendingPathComponent(safeName)
+            let dst = workDir.appendingPathComponent("\(idx)-\(safeName)")
             do {
-                let (actualName, actualBytes) = try await fetchOriginalFile(
-                    originMemberID: origin.memberID,
-                    projectID: project.id,
-                    item: item,
-                    defaultFilename: safeName,
-                    to: dst,
-                    lan: lan,
-                    server: server,
-                    transferTag: transferTag,
-                    doneIndex: idx,
-                    totalCount: items.count
-                )
                 try await take(item, dst, actualName)
                 outcome.saved += 1
-                outcome.totalBytes += actualBytes
+                outcome.totalBytes += file.bytes
                 outcome.savedFilenames.append(actualName)
-                if var cur = activeTransfer, cur.id == transferTag {
-                    cur.doneCount = outcome.saved
-                    activeTransfer = cur
-                }
+                meter.complete(item.id, bytes: file.bytes)
+                await updateOriginalProgress(transferTag, snapshot: meter.snapshot, doneCount: outcome.saved)
             } catch {
                 outcome.failed += 1
                 outcome.errorMessage = error.localizedDescription
@@ -1031,14 +1140,31 @@ final class SpaceSync: ObservableObject {
         return outcome
     }
 
+    private func updateOriginalProgress(_ transferTag: String, snapshot: OriginalTransferMeter.Snapshot,
+                                        doneCount: Int? = nil) {
+        guard var current = activeTransfer, current.id == transferTag else { return }
+        current.bytesDone = snapshot.done
+        current.bytesTotal = snapshot.total
+        if let doneCount { current.doneCount = doneCount }
+        activeTransfer = current
+    }
+
+    private func updateOriginalRate(_ transferTag: String, _ rate: Double) {
+        guard var current = activeTransfer, current.id == transferTag else { return }
+        current.bytesPerSec = rate
+        activeTransfer = current
+    }
+
     private func fetchOriginalFile(originMemberID: String, projectID: UUID, item: PItem, defaultFilename: String,
                                    to dst: URL, lan: SpaceClient?, server: SpaceClient, transferTag: String,
-                                   doneIndex: Int, totalCount: Int) async throws -> (filename: String, bytes: Int64) {
+                                   doneIndex: Int, totalCount: Int,
+                                   progress: @escaping @Sendable (Int64, Int64) async -> Void) async throws -> (filename: String, bytes: Int64) {
         let encItem = SpaceClient.encodeItemSegment(item.id)
         let qItem = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? encItem
         let startedAt = CFAbsoluteTimeGetCurrent()
 
-        if let lan {
+        // Once the LAN failed for this origin (another photo of this save found it gone), the rest go by the server at once.
+        if let lan, lanReachableOrigins.contains(originMemberID) {
             do {
                 // HEAD/GET over LAN direct HTTPS (30-100 MB/s on same Wi-Fi!)
                 let resp = try await lan.rawRequest("space-lan/media/\(projectID.uuidString)/\(encItem)?tier=original&itemId=\(qItem)", timeout: 180)
@@ -1053,12 +1179,8 @@ final class SpaceSync: ObservableObject {
                     let finalName = (hdrName?.isEmpty == false ? hdrName! : defaultFilename)
                     let bytes = Int64(resp.data.count)
                     let rate = Double(bytes) / max(0.05, CFAbsoluteTimeGetCurrent() - startedAt)
-                    if var cur = activeTransfer, cur.id == transferTag {
-                        cur.bytesDone = bytes
-                        cur.bytesTotal = bytes
-                        cur.bytesPerSec = rate
-                        activeTransfer = cur
-                    }
+                    await progress(bytes, bytes)
+                    if var cur = activeTransfer, cur.id == transferTag { cur.bytesPerSec = rate; activeTransfer = cur }
                     return (finalName, bytes)
                 }
                 if resp.status == 409 {
@@ -1069,6 +1191,10 @@ final class SpaceSync: ObservableObject {
                 markLANFailed(originMemberID)
             } catch {
                 markLANFailed(originMemberID)
+            }
+            if var current = activeTransfer, current.id == transferTag {
+                current.way = .server
+                activeTransfer = current
             }
         }
 
@@ -1112,15 +1238,9 @@ final class SpaceSync: ObservableObject {
         try await server.downloadTransferParallel(
             req.transferId, totalBytes: ready.bytes, expectedSHA256: ready.sha256, to: dst, concurrency: 4
         ) { done, total in
+            await progress(done, total)
             let rate = Double(done) / max(0.05, CFAbsoluteTimeGetCurrent() - dlStart)
-            Task { @MainActor in
-                if var cur = SpaceSync.shared.activeTransfer, cur.id == transferTag {
-                    cur.bytesDone = done
-                    cur.bytesTotal = total
-                    cur.bytesPerSec = rate
-                    SpaceSync.shared.activeTransfer = cur
-                }
-            }
+            await MainActor.run { self.updateOriginalRate(transferTag, rate) }
         }
         // Delete immediately from server after SHA-256 verification succeeds!
         await server.deleteTransfer(req.transferId)
@@ -1285,6 +1405,51 @@ final class SpaceSync: ObservableObject {
         }
         Task { [weak self] in
             await self?.refreshNow()
+        }
+    }
+
+    private final class OriginalTransferMeter: @unchecked Sendable {
+        struct Snapshot: Sendable {
+            let done: Int64
+            let total: Int64
+        }
+
+        private let lock = NSLock()
+        private let itemCount: Int
+        private var expected: [String: Int64]
+        private var received: [String: Int64] = [:]
+
+        init(items: [PItem]) {
+            itemCount = items.count
+            expected = Dictionary(uniqueKeysWithValues: items.compactMap { item in
+                guard let bytes = item.remote?.bytes, bytes > 0 else { return nil }
+                return (item.id, bytes)
+            })
+        }
+
+        var total: Int64 {
+            lock.withLock { expected.count == itemCount ? expected.values.reduce(0, +) : 0 }
+        }
+
+        var snapshot: Snapshot {
+            lock.withLock {
+                let hasAllSizes = expected.count == itemCount && expected.values.allSatisfy { $0 > 0 }
+                return Snapshot(done: received.values.reduce(0, +), total: hasAllSizes ? expected.values.reduce(0, +) : 0)
+            }
+        }
+
+        func update(itemID: String, done: Int64, total: Int64) {
+            lock.withLock {
+                if total > 0 { expected[itemID] = total }
+                received[itemID] = max(received[itemID] ?? 0, done)
+            }
+        }
+
+        func complete(_ itemID: String, bytes: Int64) {
+            lock.withLock {
+                if bytes > 0 { expected[itemID] = bytes }
+                received[itemID] = bytes
+            }
         }
     }
 }

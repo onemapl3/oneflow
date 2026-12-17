@@ -10,6 +10,51 @@ struct TransportPage: View {
     }
 }
 
+/// In a build with the official relay, what 设置引导 was (the way is asked on the first page, `WelcomeView`): 设置 →
+/// 传送方式 itself over the page it was opened from, with why on top when a 发布机 did not come for a post.
+struct TransportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = AppObjects.router?.guideNote
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let note {
+                    Section {
+                        ForEach(note.reasons, id: \.self) { Text($0) }
+                    } header: {
+                        Text(note.title)
+                    }
+                    .font(.subheadline)
+                    .accessibilityIdentifier("route-guide-reasons")
+                }
+                TransportSections()
+            }
+            .navigationTitle("传送方式")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("route-done") }
+            }
+        }
+        .onDisappear { AppObjects.router?.guideNote = nil }
+    }
+}
+
+/// 设置 → 传送方式, its value: the way chosen, and 「· 未登录」 when that is the official relay and this device is not in it, so
+/// signed out does not look the same as signed in.
+struct TransportChosen: View {
+    @ObservedObject private var cloud = CloudSync.shared
+    @ObservedObject private var space = SpaceSync.shared
+
+    var body: some View {
+        if let r = cloud.effective {
+            Text(r == .official && space.officialIdentity == nil ? r.title + " · 未登录" : r.title)
+        } else {
+            Text("未选择")
+        }
+    }
+}
+
 struct TransportSections: View {
     @ObservedObject private var cloud = CloudSync.shared
     @ObservedObject private var checker = RouteChecker.shared
@@ -19,8 +64,9 @@ struct TransportSections: View {
 
     var body: some View {
         Section {
-            ForEach(OffNetworkRoute.allCases) { r in
-                RouteOptionRow(route: r, selected: cloud.effective == r) {
+            ForEach(OffNetworkRoute.choices) { r in
+                RouteOptionRow(route: r, selected: cloud.effective == r, recommended: r == .official) {
+                    OfficialAccount.shared.clearFailure()
                     cloud.choose(r)
                     Task { await Machine.shared.refresh(force: true) }
                 }
@@ -28,13 +74,14 @@ struct TransportSections: View {
         } header: {
             Text("不在同一 Wi-Fi 网络时")
         } footer: {
-            Text("在同一 Wi‑Fi 时直接传送，不经过这两种方式。")
+            Text(OfficialRelay.offered ? "在同一 Wi‑Fi 时直接传送，不经过这几种方式。" : "在同一 Wi‑Fi 时直接传送，不经过这两种方式。")
         }
         .task { await checker.check(cloud.effective) }
         // Back from the system's 设置 (where iCloud is signed in to): looked at again, without a button for it.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await checker.check(cloud.effective) } }
         }
+        if cloud.effective == .official { OfficialSections() }
         if cloud.effective == .icloud { icloudSection }
         if cloud.effective == .server { serverSection }
     }
@@ -107,7 +154,7 @@ struct TransportSections: View {
     /// The servers this phone is paired with, one address each.
     private var servers: [PairedPublisher] {
         var seen = Set<String>()
-        return book.saved.publishers.filter { $0.isServer || $0.twin != nil }.filter { seen.insert(RelayAddress.label($0.relay)).inserted }
+        return book.saved.publishers.filter { ($0.isServer || $0.twin != nil) && !OfficialRelay.isOfficial($0.relay) }.filter { seen.insert(RelayAddress.label($0.relay)).inserted }
     }
 
     private var serverSection: some View {

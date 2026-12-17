@@ -471,10 +471,22 @@ const short = shortTitle(D.title);
 const lead = !short && D.title ? D.title + "\n" : "";
 await page.click(".input-editor", { label: "post description" });
 await page.keyboard.insertText(lead + (D.body || ""));
+let topicNote = "";
 if (D.tags.length) {
-  await page.keyboard.insertText((lead || D.body ? "\n\n" : "") + D.tags.map((t) => "#" + t).join(" ") + " ");
+  let insertFailed = false;
+  await page.keyboard.insertText((lead || D.body ? "\n\n" : "") + D.tags.map((t) => "#" + t).join(" ") + " ").catch(error => {
+    if (/permission prompt|now controls|TASK_SPACE_NAME_IN_USE/i.test(String(error))) throw error;
+    insertFailed = true;
+  });
   await page.waitForTimeout(800);
   await page.keyboard.press("Escape");
+  const description = await page.evaluate(() => document.querySelector("wujie-app")?.shadowRoot
+    ?.querySelector(".input-editor")?.innerText).catch(() => null);
+  if (description != null || insertFailed) {
+    const hashtags = (description || "").replace(/[\u200b-\u200d\ufeff]/g, "").split(/\s+/);
+    const missing = D.tags.filter(t => !hashtags.includes("#" + t));
+    if (missing.length) topicNote = "。话题没选上，已跳过：" + missing.map(t => "#" + t).join("、");
+  }
 }
 await page.waitForTimeout(600);
 await page.keyboard.press("Escape");
@@ -571,7 +583,7 @@ if (D.dry) {
   const late = Date.now() - STARTED > 11 * 60 * 1000;
   const lateNote = late ? "；用时超过 11 分钟，正式发会停下不点发表" : "";
   const would = press.n === 1 && press.lands && !press.disabled && !late && !hidden;
-  await stop(page, would ? "done" : "failed", `试运行：视频传完了，描述${short && !shortNote ? "和短标题" : ""}填好了${shortNote}${placeNote}${coverNote}，${found}，没点发表${hiddenNote}${lateNote}`, false);
+  await stop(page, would ? "done" : "failed", `试运行：视频传完了，描述${short && !shortNote ? "和短标题" : ""}填好了${shortNote}${placeNote}${coverNote}，${found}，没点发表${hiddenNote}${lateNote}${topicNote}`, false);
 }
 
 if (press.n !== 1) await stop(page, "failed", `发表按钮找到 ${press.n} 个，没敢点，页面可能改版了`);
@@ -582,7 +594,7 @@ if (!press.lands || press.disabled) {
   await stop(page, "failed", press.disabled ? "发表按钮是灰的（视频可能还没处理完），没点" : "发表按钮上盖着别的东西（提示或弹窗），没点；去 Mac 上看一眼再重发");
 }
 await confirmTime();
-console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title: shortNote ? "" : short, body: lead + (D.body || "") }));
+console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title: shortNote ? "" : short, topicNote, body: lead + (D.body || "") }));
 await page.mouse.click(press.x, press.y, { label: "publish post" });
 // After 发表 the page goes back to 视频管理 (/platform/post/list).
 const ok = await page.waitForFunction(
@@ -592,6 +604,6 @@ const ok = await page.waitForFunction(
   { timeout: 180000 },
 ).then(() => true).catch(() => false);
 await page.screenshot({ path: D.shot.replace(/\.png$/, "-after.png") }).catch(() => {});
-out(ok ? { state: "submitted", message: "已提交发表" }
+out(ok ? { state: "submitted", message: "已提交发表" + topicNote }
   : { state: "failed", message: "点了发表，但没看到发表成功，去视频号助手的「视频管理」看一眼" });
 await leave(page);

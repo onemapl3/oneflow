@@ -144,6 +144,67 @@ struct SpaceClient: Sendable {
         return try await jsonRequest("space/enroll", method: "POST", jsonBody: body, timeout: 20)
     }
 
+    // MARK: - Signed in with Apple (the official relay)
+
+    /// Into the space of this Apple account (opened now if it has none): `apple` is the token and nonce of Apple's own
+    /// sign-in (iPhone, iPad), or the ticket and verifier of the browser one (Mac). The answer is the same as enrolling's.
+    static func signIn(baseURL: URL, apple: [String: String], name: String, kind: String, deviceKey: String) async throws -> EnrollResponse {
+        var body: [String: Any] = ["device": ["name": name, "kind": kind], "deviceKey": deviceKey]
+        for (k, v) in apple { body[k] = v }
+        let path = apple["ticket"] == nil ? "space/auth/apple" : "space/auth/apple/exchange"
+        return try await SpaceClient(baseURL: baseURL, token: "").jsonRequest(path, method: "POST", jsonBody: body, timeout: 20)
+    }
+
+    struct Usage: Decodable, Sendable, Equatable {
+        let used: Double
+        let limit: Double?
+        let resets: Double
+        let stored: Double
+        let storeLimit: Double?
+        let paused: Bool?
+    }
+
+    func usage() async throws -> Usage {
+        try await jsonRequest("space/usage", method: "GET", timeout: 15)
+    }
+
+    /// Everything of this space on the server: devices, projects, 发布机 and their jobs, files; every key stops working.
+    func deleteSpace() async throws {
+        let resp = try await rawRequest("space", method: "DELETE", timeout: 30)
+        guard (200..<300).contains(resp.status) else { throw Self.decodeError(resp) }
+    }
+
+    /// One device out of the space (退出登录 takes this device's own): its key stops working; the rest stays.
+    func removeMember(_ id: String) async throws {
+        let resp = try await rawRequest("space/members/\(id)", method: "DELETE", timeout: 20)
+        guard (200..<300).contains(resp.status) else { throw Self.decodeError(resp) }
+    }
+
+    struct OpenedPublisher: Decodable, Sendable {
+        struct Info: Decodable, Sendable { let id: String; let name: String }
+        let publisher: Info
+        let token: String
+    }
+
+    /// This device becomes a 发布机 of its space (asked again: the same one, a new key).
+    func openPublisher(name: String) async throws -> OpenedPublisher {
+        try await jsonRequest("space/publishers", method: "POST", jsonBody: ["name": name], timeout: 20)
+    }
+
+    struct PublisherKey: Decodable, Sendable {
+        struct Device: Decodable, Sendable { let id: String; let name: String? }
+        struct Info: Decodable, Sendable { let id: String; let name: String }
+        let token: String
+        let device: Device
+        let publisher: Info
+    }
+
+    /// A key for handing posts to a 发布机 of this space, no pairing (asked again: the old one stops working).
+    func publisherKey(_ publisherID: String) async throws -> PublisherKey {
+        // No body: the relay does not read one here, and what it leaves on the connection spoils the next request on it (501).
+        try await jsonRequest("space/publishers/\(publisherID)/device", method: "POST", timeout: 20)
+    }
+
     struct InviteIssued: Decodable, Sendable {
         let id: String
         let code: String
@@ -207,6 +268,8 @@ struct SpaceClient: Sendable {
         let lanKey: String?
         let devices: [SpaceDevice]
         let publishers: [SpacePublisherInfo]
+        /// This month's use and the long-term storage (the official relay; also `GET space/usage`).
+        let quota: Usage?
     }
 
     func heartbeat(name: String, kind: String, sharesProjects: Bool, volumes: [String],
@@ -460,7 +523,7 @@ struct SpaceClient: Sendable {
                                                               body: chunk, headers: ["Content-Type": "application/octet-stream"], timeout: 120)
                             if (200..<300).contains(r.status) { return }
                             lastErr = Self.decodeError(r)
-                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(r.status) { throw lastErr! }
+                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(r.status) || RelayLimit.final(r.data) { throw lastErr! }
                         } catch { lastErr = error }
                     }
                     throw lastErr ?? SpaceError.timeout
@@ -479,7 +542,7 @@ struct SpaceClient: Sendable {
     }
 
     func downloadTransferParallel(_ tid: String, totalBytes: Int64, expectedSHA256: String?, to destURL: URL,
-                                  concurrency: Int = 4, onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) async throws {
+                                  concurrency: Int = 4, onProgress: (@Sendable (Int64, Int64) async -> Void)? = nil) async throws {
         try? FileManager.default.removeItem(at: destURL)
         FileManager.default.createFile(atPath: destURL.path, contents: nil)
         let fh = try FileHandle(forWritingTo: destURL)
@@ -523,11 +586,11 @@ struct SpaceClient: Sendable {
                                     try fh.write(contentsOf: resp.data)
                                 }
                                 let got = counter.add(Int64(expected))
-                                onProgress?(got, totalBytes)
+                                await onProgress?(got, totalBytes)
                                 return
                             }
                             lastErr = Self.decodeError(resp)
-                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(resp.status) { throw lastErr! }
+                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(resp.status) || RelayLimit.final(resp.data) { throw lastErr! }
                         } catch { lastErr = error }
                     }
                     throw lastErr ?? SpaceError.timeout
@@ -601,13 +664,16 @@ struct SpaceClient: Sendable {
     // MARK: - Remote Publish Commands & Space Cross-Publisher Relay
 
     func createCommand(id: String, origin: String, projectID: String, jobID: String, targetPublisher: String,
-                       dry: Bool, schedule: String?, recipe: RemotePublishRecipe) async throws {
+                       schedule: String?, recipe: RemotePublishRecipe) async throws {
         let recipeData = try JSONEncoder().encode(recipe)
         let recipeObj = try JSONSerialization.jsonObject(with: recipeData)
         var body: [String: Any] = [
             "id": id, "origin": origin, "projectId": projectID, "jobId": jobID,
-            "targetPublisher": targetPublisher, "dry": dry, "recipe": recipeObj
+            "targetPublisher": targetPublisher, "recipe": recipeObj
         ]
+        #if PUBFLOW_TESTING
+        body["dry"] = PublisherManifest.requestedDryRun
+        #endif
         if let schedule { body["schedule"] = schedule }
         let raw = try JSONSerialization.data(withJSONObject: body)
         let resp = try await rawRequest("space/commands", method: "POST", body: raw,
@@ -676,7 +742,7 @@ struct SpaceClient: Sendable {
                                                               headers: ["Content-Type": "application/octet-stream"], timeout: 120)
                             if (200..<300).contains(r.status) { return }
                             lastErr = Self.decodeError(r)
-                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(r.status) { throw lastErr! }
+                            if ![429, 502, 503, 504, 520, 521, 522, 523, 524].contains(r.status) || RelayLimit.final(r.data) { throw lastErr! }
                         } catch { lastErr = error }
                     }
                     throw lastErr ?? SpaceError.timeout

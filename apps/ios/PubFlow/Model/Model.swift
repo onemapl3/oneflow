@@ -177,6 +177,48 @@ struct Caption: Codable, Hashable {
     }
 }
 
+/// Count the published text before optional topics. Only 小红书 turns articles into ordinary notes.
+struct BodyCount {
+    let platform: Platform
+    let count: Int
+    let limit: Int
+
+    init?(platform: Platform, title: String, body: String, article: Bool) {
+        guard !article || platform == .xhs else { return nil }
+        self.platform = platform
+        switch platform {
+        case .x:
+            // Match the title separator and weights used by x-publish.mjs.
+            let text = [title, body].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+            count = text.unicodeScalars.reduce(0) { $0 + ($1.value > 0x10ff ? 2 : 1) }
+            limit = 280
+        case .xhs, .dy, .sph, .wx:
+            count = body.unicodeScalars.count
+            limit = 1000
+        case .mo:
+            count = body.unicodeScalars.count
+            limit = 1500
+        case .bili:
+            // The relay's body field, for both video descriptions and dynamics.
+            count = body.unicodeScalars.count
+            limit = 2000
+        }
+    }
+
+    var field: String { platform == .x ? "标题和正文" : "正文" }
+    var warning: String? {
+        guard count > limit else { return nil }
+        return "\(platform.label)\(field)超出 \(count - limit) 字，请缩短到 \(limit) 字以内"
+    }
+}
+
+extension Post {
+    var bodyCount: BodyCount? {
+        BodyCount(platform: platform, title: caption.title, body: caption.body, article: isArticle)
+    }
+}
+
 enum PubState: String, Codable {
     case uploading, queued, scheduled, running, done, failed, ready
     case needsUser = "needs_user"
@@ -378,10 +420,15 @@ extension Project {
         return "\(photos) 张 · \(videos) 个视频"
     }
 
-    var countText: String {
+    var mediaCounts: (photos: Int, videos: Int) {
         var videos = 0
         for it in items where it.isVideo { videos += 1 }
-        return Self.countText(photos: items.count - videos, videos: videos)
+        return (items.count - videos, videos)
+    }
+
+    var countText: String {
+        let counts = mediaCounts
+        return Self.countText(photos: counts.photos, videos: counts.videos)
     }
 }
 

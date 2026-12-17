@@ -206,12 +206,8 @@ async function freeBytes(dir) {
   }
 }
 
-function bodyText(m) {
-  // Tags are added separately by the page scripts (小红书: picked from its topic list, so they become topics).
-  return (m.body || '').slice(0, 900);
-}
-
 function titleText(m, platform) {
+  if (platform === 'x') return (m.title || '').trim();
   const t = (m.title || m.collection || '').trim();
   return [...t].slice(0, platform === 'xhs' ? 20 : 30).join('');
 }
@@ -221,6 +217,10 @@ async function egoScript(name, data) {
   if (src.includes('__FIND_TEXT__')) {
     const inc = await fs.readFile(path.join(HERE, 'ego', 'find-text.inc.mjs'), 'utf8');
     src = src.replace('__FIND_TEXT__', () => inc);
+  }
+  if (src.includes('__PLAIN_TOPICS__')) {
+    const inc = await fs.readFile(path.join(HERE, 'ego', 'plain-topics.inc.mjs'), 'utf8');
+    src = src.replace('__PLAIN_TOPICS__', () => inc);
   }
   if (src.includes('__FIT__')) {
     const inc = await fs.readFile(path.join(HERE, 'ego', 'fit.inc.mjs'), 'utf8');
@@ -276,7 +276,7 @@ async function publishLiveJob(m, platform, dir) {
   };
   const res = await mika.publishLive({
     m, spec: m.platforms[platform], dir, dry: DRY || m.dry === true,
-    title: titleText(m, platform), body: bodyText(m), tags: (m.tags || []).filter(Boolean).slice(0, 10),
+    title: titleText(m, platform), body: m.body || '', tags: (m.tags || []).filter(Boolean).slice(0, 10),
     home: HOME, progress, log,
   });
   return { ...res, viaPhone: true };
@@ -392,7 +392,7 @@ async function publishOne(m, platform, dir) {
     article: article ? { ...m.article, cover: m.article.cover ? path.join(dir, m.article.cover) : null,
       blocks: m.article.blocks.map((b) => (b.photo ? { ...b, photo: path.join(dir, b.photo) } : b)) } : null,
     title: platform === 'bili' && video ? String(m.title || '').trim() : titleText(m, platform),
-    body: platform === 'bili' && video ? m.body || '' : bodyText(m),
+    body: m.body || '',
     tags: (m.tags || []).filter(Boolean).slice(0, 10),
     // 地点 (小红书 so far): where the photos were taken, as the phone named it.
     place: String(m.place || '').trim().slice(0, 60),
@@ -505,14 +505,16 @@ async function publishOne(m, platform, dir) {
       const pending = await verifySubmitted(m, platform, row, submitted, dir);
       if (res?.state === 'needs_user') pending.message += '。' + res.message;
       else if (pending.state === 'done' && res?.state === 'submitted' && typeof res.message === 'string' && res.message.startsWith('已发布'))
-        pending.message = res.message.replace(/^已发布(（[^）]*）)?/, (said) => said + '，' + pending.message).slice(0, 200);
+        pending.message = res.message.replace(/^已发布(（[^）]*）)?/, (said) => said + '，' + pending.message);
+      if (submitted?.topicNote && !pending.message?.includes(submitted.topicNote))
+        pending.message = (pending.message || '') + submitted.topicNote;
       return pending;
     }
     if (res?.state === 'done' || res?.state === 'submitted')
       return { state: 'needs_user', message: '没核实到：缺少本次提交记录，请先到平台确认' };
   }
   if (data.dry && m.nativeSchedule && res?.state === 'done')
-    return { ...res, message: '试运行，已填平台定时 · ' + new Date(m.nativeSchedule).toLocaleString('zh-CN') + '，停在发布按钮前' };
+    return { ...res, message: '试运行，已填平台定时 · ' + new Date(m.nativeSchedule).toLocaleString('zh-CN') + '，停在发布按钮前。' + res.message };
   if (res?.state && !res.handoff) return res;
   const thrown = `${r.err}\n${r.out}`.split('\n').find((l) => /^\w*Error\b|^\s*(page|task)\.\w+ /.test(l));
   log('  ego gave no result: exit', r.code, thrown ? `«${thrown.trim().slice(0, 400)}»` : '', (r.err || r.out).trim().slice(-300).replace(/\s+/g, ' '));
@@ -635,6 +637,8 @@ async function handleJob(m) {
       if (await report(m.id, platform, 'running', '定时已到，正在作品后台核实') !== 'ok') continue;
       let res;
       try {
+        const limit = { xhs: 1000, dy: 1000, sph: 1000, mo: 1500, bili: 2000 }[platform];
+        if (limit && Array.from(m.body || '').length > limit) throw Error('正文超过 ' + limit + ' 字，没发');
         await fs.mkdir(dir, { recursive: true });
         const row = registry.get(platform, spec.account ?? 'default');
         if (!row) throw Error('账号已移除');

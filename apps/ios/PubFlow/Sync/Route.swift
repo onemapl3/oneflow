@@ -10,10 +10,16 @@ enum Way: String, Codable, Sendable {
     var label: String {
         switch self {
         case .lan: return "经同一 Wi-Fi 网络"
-        case .server: return "经自建服务器"
+        case .server: return Way.after("经")
         case .icloud: return "经 iCloud 同步"
         }
     }
+
+    /// What the relay is called: the official one when that is the way chosen (`CloudSync.choose`), else the person's own.
+    nonisolated(unsafe) static var officialChosen = false
+    static var serverName: String { officialChosen ? "OneFlow 官方服务器" : "自建服务器" }
+    /// `word` and the server's name, with the space Chinese takes before a Latin word ("经 OneFlow 官方服务器", "经自建服务器").
+    static func after(_ word: String) -> String { word + (officialChosen ? " " : "") + serverName }
 }
 
 extension Way {
@@ -21,7 +27,7 @@ extension Way {
     var short: String {
         switch self {
         case .lan: return "同一 Wi-Fi"
-        case .server: return "自建服务器"
+        case .server: return Way.serverName
         case .icloud: return "iCloud 同步"
         }
     }
@@ -40,8 +46,8 @@ extension RouteProblem {
             default: return "连不上 iCloud"
             }
         case .icloudSilent: return "iCloud 里没看到它"
-        case .serverNotPaired: return "自建服务器上还没有它"
-        case .serverUnreachable: return "连不上自建服务器"
+        case .serverNotPaired: return Way.officialChosen ? "发布机还没连上官方服务器" : "自建服务器上还没有它"
+        case .serverUnreachable: return Way.after("连不上")
         case .onlyICloud: return "只能经 iCloud，当前选的是自建服务器"
         case .onlyServer: return "只走自建服务器，当前选的是 iCloud 同步"
         }
@@ -58,8 +64,8 @@ extension RouteProblem {
             default: return "手机连不上 iCloud"
             }
         case .icloudSilent: return "iCloud 里没看到它（它可能没开机、没打开 OneFlow，或登录的不是同一个 Apple 账户）"
-        case .serverNotPaired: return "它还没有接上自建服务器"
-        case .serverUnreachable: return "手机连不到你的自建服务器"
+        case .serverNotPaired: return Way.after("它还没有接上")
+        case .serverUnreachable: return Way.officialChosen ? "手机连不上 OneFlow 官方服务器" : "手机连不到你的自建服务器"
         case .onlyICloud: return "它只能经 iCloud 连接，而你选的是自建服务器"
         case .onlyServer: return "它只走自建服务器，不经 iCloud 同步"
         }
@@ -75,18 +81,37 @@ extension RouteProblem {
     }
 }
 
+/// What the person chooses for when the 发布机 is not on the same Wi-Fi network: three ways side by side, the official relay
+/// first and recommended, and no fourth: not sending at all would be an app that cannot publish. Nothing is chosen until the
+/// person chooses.
 enum OffNetworkRoute: String, CaseIterable, Identifiable, Sendable {
-    case icloud, server
+    case official, icloud, server
 
     var id: String { rawValue }
 
-    var title: String { self == .icloud ? "iCloud 同步" : "自建服务器" }
+    /// The ways this build offers, in order: the official relay only when it has one (`OfficialRelay.address`).
+    static var choices: [OffNetworkRoute] { allCases.filter { $0 != .official || OfficialRelay.offered } }
 
+    /// The one marked 「推荐」: the official relay, or iCloud in a build without one.
+    static var recommended: OffNetworkRoute { OfficialRelay.offered ? .official : .icloud }
+
+    var title: String {
+        switch self {
+        case .official: return "OneFlow 官方服务器"
+        case .icloud: return "iCloud 同步"
+        case .server: return "自建服务器"
+        }
+    }
+
+    /// A relay carries both the official and the person's own server.
     var way: Way { self == .icloud ? .icloud : .server }
 
     /// The small print under the option: what it is, and what has to be ready.
     func detail(on device: String = Dev.bare) -> String {
         switch self {
+        case .official:
+            // What signing in gets, not how long it keeps things: that is said on the privacy page only.
+            return "用 Apple 登录，同一账户的设备自动连上、共享项目，稿件交给发布机发。"
         case .icloud:
             // One line (UI-SPEC §10); whether this device's iCloud is ready is said in the group below when chosen.
             return "经你的 iCloud 传送，发完自动删除；两台设备登录同一 Apple 账户。"
@@ -118,6 +143,9 @@ enum RouteProblem: Equatable, Sendable {
         let lead = offWiFi ? "\(device)与「\(name)」不在同一 Wi-Fi 网络。" : ""
         switch self {
         case .notChosen:
+            if OfficialRelay.offered {
+                return lead + "还没选不在同一 Wi-Fi 时的传送方式：请在 OneFlow 官方服务器、iCloud 同步、自建服务器中选一种。"
+            }
             return lead + "「不在同一 Wi-Fi 网络时」的传送方式还没有选择。请选择 iCloud 同步或自建服务器。"
         case .icloud(let a):
             switch a {
@@ -128,12 +156,16 @@ enum RouteProblem: Equatable, Sendable {
         case .icloudSilent:
             return lead + "iCloud 可用，但没有看到「\(name)」。请确认它也选择了「iCloud 同步」，并登录了同一个 Apple 账户。"
         case .serverNotPaired:
+            if Way.officialChosen {
+                return lead + "「\(name)」还没连上 OneFlow 官方服务器。请在「\(name)」的 OneFlow 里打开「当发布机」，用同一个 Apple 账户登录。"
+            }
             // One paired on a Wi-Fi network (an iPad) gets its place on the server over that network by itself, once it has one.
             if offWiFi {
                 return lead + "已选用自建服务器，但自建服务器上还没有「\(name)」：它还没有接上自建服务器。请在「\(name)」的「当发布机」页确认自建服务器一行显示「在线」，接上后这里会自动连上；或改用 iCloud 同步。"
             }
             return lead + "已选用自建服务器，但「\(name)」还没有配对自建服务器。请在发布机上出示配对码并扫码配对，或改用 iCloud 同步。"
         case .serverUnreachable:
+            if Way.officialChosen { return lead + "连不上 OneFlow 官方服务器。请检查网络连接（含 VPN、代理）后再试。" }
             return lead + "连不上自建服务器。请检查网络连接（含 VPN、代理），并确认自建服务器已开启。"
         case .onlyICloud:
             return lead + "「\(name)」只能通过 iCloud 同步连接，而当前选择的是自建服务器。"
@@ -258,18 +290,22 @@ enum RouteFailure {
         case .unreachable?:
             switch way {
             case .icloud: return "连不上 iCloud：发布稿没能放进 iCloud，没发出去。请检查网络后重发。"
+            case .server where Way.officialChosen: return "连不上 OneFlow 官方服务器：发布稿没发出去。请检查网络连接（含 VPN、代理）后重发。"
             case .server: return "连不上自建服务器：发布稿没发出去。请检查网络连接（含 VPN、代理），并确认自建服务器已开启，然后重发。"
             case .lan: return "连不上「\(name)」：请确认与发布机连接同一 Wi-Fi 网络，且发布机已开启。"
             }
         case .revoked?:
             switch way {
+            case .server where Way.officialChosen: return "OneFlow 官方服务器的登录已失效，没发出去。请在设置 → 传送方式里重新登录。"
             case .server: return "自建服务器的配对已失效，没发出去。请重新配对。"
             default: return "与「\(name)」的配对已失效，没发出去。请重新配对。"
             }
-        case let .http(code, _)?:
+        case let .http(code, body)?:
+            // Its own words when it gave a reason (a relay's monthly limit), as `RelayError` says them.
+            if let why = RelayError.reason(body) { return why }
             switch way {
             case .icloud: return "iCloud 没有收下发布稿（错误码 \(code)），没发出去。"
-            case .server: return "自建服务器没有收下发布稿（错误码 \(code)），没发出去。"
+            case .server: return Way.serverName + "拒收了这条稿，没发出去（错误码 \(code)）。"
             case .lan: return "「\(name)」没有收下发布稿（错误码 \(code)），没发出去。"
             }
         default:
@@ -390,6 +426,21 @@ final class RouteChecker: ObservableObject {
                 }
                 return .ok("iCloud 可用。在线的发布机：" + there.map(\.name).joined(separator: "、") + "。")
             }
+        case .official:
+            let account = OfficialAccount.shared
+            // Not signed in yet: nothing wrong to say; the sign-in button is right under the options.
+            guard SpaceSync.shared.officialIdentity != nil else { return .none }
+            await SpaceSync.shared.refreshNow()
+            if let why = SpaceSync.shared.lastError, !SpaceSync.shared.serverReachable { return .problem(why, fix: nil) }
+            let book = PublisherBook.shared
+            let mine = book.saved.publishers.filter { OfficialRelay.isOfficial($0.relay) }
+            await account.refreshUsage()
+            guard !mine.isEmpty else {
+                return .ok("已连接，还没有发布机。在 Mac 的 OneFlow 里打开 设置 →「这台 Mac 当发布机」，用同一个 Apple 账户登录。")
+            }
+            let online = Set(SpaceSync.shared.publishers.filter(\.online).map(\.id))
+            let said = mine.map { "「\($0.name)」" + (online.contains($0.publisher) ? "在线" : "目前不在线") }
+            return .ok("已连接。" + said.joined(separator: "；") + "。")
         case .server:
             let book = PublisherBook.shared
             // An iPad paired that has no place on the server here yet: looked for first (`ServerLine`).

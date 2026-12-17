@@ -18,8 +18,9 @@ final class PublisherRunner: ObservableObject {
     /// Called with true before a job and false after it: the host keeps OneFlow running while WeChat or 小红书 is in
     /// front (silent audio, as Poki's KeepAlive does). The runner itself only asks iOS for background time.
     var keepRunning: ((Bool) -> Void)?
-    /// 发布方式 is 正式发布 (PublisherMode): a job that is not a dry run may be posted. Off: every job stops before the Post button.
+    #if PUBFLOW_TESTING
     var publishesForReal: (() -> Bool)?
+    #endif
     /// 当场发: who is logged in to the platform is read off the screen before anything is filled in, and this decides
     /// whether the post may go out as that account (nil: it may; a failure: it stops there, nothing is switched).
     var accountGate: ((_ platform: String, _ found: AccountCheck.Account) -> PublishFailure?)?
@@ -27,14 +28,16 @@ final class PublisherRunner: ObservableObject {
     /// `GET worker` gives them (`accounts`).
     var onAccounts: (([String: Bool], [String: [String: Any]]) -> Void)?
 
+    #if PUBFLOW_TESTING
+    static let fakeDone = "试运行（模拟）"
     static func dryDone(_ platform: String) -> String {
         platform == "mo" ? "试运行完成：\(Dev.model) 上已填好，停在发表前，没有发出" : "试运行完成：\(Dev.model) 上已填好，停在发布前，没有发出"
     }
+    #endif
     /// What the phone shows when the Post button was tapped and the post seen to go.
     static func posted(_ platform: String) -> String {
         platform == "mo" ? "已发布：\(Dev.model) 上已点发表，「我 → 朋友圈」里已看到这条发出" : "已发布：\(Dev.model) 上已点发布，填写页已关闭"
     }
-    static let fakeDone = "试运行（模拟）"
     /// The platforms an iPad takes, in the order they run.
     static let platforms = ["mo", "xhs"]
     /// How long to wait for a poke before looking for a due job again.
@@ -351,6 +354,12 @@ final class PublisherRunner: ObservableObject {
     // MARK: One job
 
     private func work(_ job: PublisherJob) async {
+        if let refusal = job.manifest.refusal {
+            for platform in job.manifest.platforms.keys {
+                _ = jobs.report(job.id, platform: platform, state: "failed", message: refusal.message)
+            }
+            return
+        }
         jobs.busy = true
         keepRunning?(true)
         let app = UIApplication.shared
@@ -424,10 +433,10 @@ final class PublisherRunner: ObservableObject {
             sessionDriver = driver
         }
         let session = ScriptSession(driver: sessionDriver, record: record, fixedSteps: fixedSteps, progress: say)
-        session.dryRun = job.manifest.dry
         self.session = session
         defer { self.session = nil }
         #if PUBFLOW_TESTING
+        session.dryRun = job.manifest.dry
         if FakePhone.enabled { record.write("假手机计数（开始）", FakePhone.shared.countsLine) }
         defer { if FakePhone.enabled { record.write("假手机计数（结束）", FakePhone.shared.countsLine) } }
         #endif
@@ -445,6 +454,7 @@ final class PublisherRunner: ObservableObject {
             let count = min(p?.count ?? job.manifest.images.count, job.manifest.images.count, limit)
             guard count > 0 else { throw PublishFailure(reason: "这条没有图片") }
 
+            #if PUBFLOW_TESTING
             if Self.fake {
                 try await PublishAlbum.fill(job: job, platform: platform, count: count, progress: say)
                 try say("模拟填写中")
@@ -467,6 +477,7 @@ final class PublisherRunner: ObservableObject {
                 finish(job, platform, name, state: "done", message: Self.fakeDone)
                 return true
             }
+            #endif
 
             // Before anything: the screen can be read and is not locked.
             try await session.look("开始前读屏")
@@ -487,12 +498,13 @@ final class PublisherRunner: ObservableObject {
             }
             if saved == nil { saved = try await PublishAlbum.fill(job: job, platform: platform, count: count, directRecents: true, progress: say) }
             touchedApps = true
-            // The one place that decides a job is posted: this device is set to 正式发布, and the job is not a dry run.
-            // A 试运行 never gets as far as arming the session.
-            let real = publishesForReal?() == true && !job.manifest.dry
-            session.mayPost = real
+            #if PUBFLOW_TESTING
+            session.mayPost = publishesForReal?() == true && !job.manifest.dry
+            #else
+            session.mayPost = true
+            #endif
             let outcome: PostOutcome
-            let privately = job.manifest.platforms[platform]?.visibility == "private" || job.manifest.dry || !real
+            let privately = job.manifest.platforms[platform]?.visibility == "private" || !session.mayPost
             let live = try PublishAlbum.items(for: job, platform: platform, count: count).map { $0.video != nil }
             if useModel {
                 // As a 发布机 the phone chose this device for the account it is on: any account here is the one.
@@ -508,14 +520,15 @@ final class PublisherRunner: ObservableObject {
                 } catch {
                     throw PublishFailure(reason: error.localizedDescription)
                 }
-                outcome = real ? try await postFilled(filled, session: session, platform: platform, text: MomentsScript.text(job.manifest), say: say) : filled
+                outcome = try await postFilled(filled, session: session, platform: platform, text: MomentsScript.text(job.manifest), say: say)
             } else if platform == "mo" {
                 outcome = try await MomentsScript(s: session).run(job: job, count: count, privately: privately, saved: saved ?? [], live: live,
-                                                                  place: job.manifest.place, posting: real)
+                                                                  place: job.manifest.place)
             } else {
-                outcome = try await XHSLiveScript(s: session).run(job: job, count: count, saved: saved ?? [], live: live, privately: privately, posting: real)
+                outcome = try await XHSLiveScript(s: session).run(job: job, count: count, saved: saved ?? [], live: live, privately: privately)
             }
             switch outcome {
+            #if PUBFLOW_TESTING
             case .stoppedBefore(let button):
                 record.write("result", "stopped before \"\(button)\" without tapping it")
                 var tidy = ""
@@ -525,6 +538,10 @@ final class PublisherRunner: ObservableObject {
                     try? await session.backToOneFlow()
                 }
                 finish(job, platform, name, state: job.manifest.dry ? "done" : "needs_user", message: Self.dryDone(platform) + session.topicsNote + accountNote + tidy)
+            #else
+            case .stoppedBefore:
+                throw PublishFailure(reason: "未能确认发布，这条没有发出")
+            #endif
             case .posted(let button):
                 record.write("result", platform == "mo" ? "tapped \"\(button)\" once; the post showed as sent in the album" : "tapped \"\(button)\" once; the page closed")
                 try? await session.backToOneFlow()
@@ -636,6 +653,9 @@ final class PublisherRunner: ObservableObject {
     private func postFilled(_ filled: PostOutcome, session: ScriptSession, platform: String, text: String,
                             say: (String) throws -> Void) async throws -> PostOutcome {
         guard case .stoppedBefore = filled else { return filled }
+        #if PUBFLOW_TESTING
+        guard session.mayPost else { return filled }
+        #endif
         let moments = platform == "mo"
         let labels = moments ? ScreenLabels.weChatPost + ["私密发表", "Post privately"] : ScreenLabels.xhsPost
         let r = try await session.look("点发布前再读一次", full: true)
@@ -655,6 +675,7 @@ final class PublisherRunner: ObservableObject {
     /// (a step that needs one takes it, `ScriptSession.tapText`).
     private var elementsOnly: DeviceDriver { (driver as? PokiDriver)?.with(mode: .elementsOnly) ?? driver }
 
+    #if PUBFLOW_TESTING
     /// A 试运行 stopped before Post: the screen kept (dry-stopped.jpg; a dry job's pictures are test pictures), the page
     /// left without saving a draft (the same way out as after a failure, from a fresh read: the model's loop reads past
     /// the session), the screen kept again (dry-left.jpg), and back to OneFlow. True when the post page is gone.
@@ -680,6 +701,7 @@ final class PublisherRunner: ObservableObject {
         try? await quiet.backToOneFlow()
         return !open
     }
+    #endif
 
     /// After a failure or a stop: leave the app without keeping anything, and come back to OneFlow. Best effort; what it came
     /// to is read, not assumed.

@@ -75,3 +75,21 @@ async function fitAsk(post, theirs, acts = null) {
   const activity = acts && events.some((a) => a.name === got.activity) ? got.activity : "";
   return { topics, activity, note: "" };
 }
+
+// Compare with the final chips, including names left out by the platform's limit.
+function skippedTopicNote(own, recommendations, selected) {
+  const seen = new Set(selected.map(fitBare));
+  const missed = [];
+  for (const name of [...own, ...recommendations]) {
+    const key = fitBare(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    missed.push("#" + name);
+  }
+  return missed.length ? "。话题没选上，已跳过：" + missed.join("、") : "";
+}
+
+// A row can disappear between the lookup and click. Still read back the editor: the click may have landed.
+function topicActionFailed(error) {
+  if (/permission prompt|now controls|TASK_SPACE_NAME_IN_USE/i.test(String(error))) throw error;
+}

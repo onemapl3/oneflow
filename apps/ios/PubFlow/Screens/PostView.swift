@@ -31,12 +31,12 @@ struct PostView: View {
     /// 地点 being set (`PlaceEditor`).
     @State private var placing = false
     @State private var bgmEditing = false
-    /// Where the photos were taken (样式 → 信息, else their location), for 地点 when none was set.
-    @State private var autoPlace = ""
     /// The photo last shown, kept when another platform is picked.
     @State private var lastPhoto: String?
     /// The cover's shape as drawn, by what it was drawn for: at 原比例 a card's is only certain once drawn.
     @State private var drawnCover: [String: CGFloat] = [:]
+    /// The page's size, for the preview's room on the phone's page (kept while typing: the keyboard is not less room).
+    @State private var pageSize: CGSize = .zero
     /// 封面 of a 发布稿 of a video: the photo being picked from the library.
     @State private var pickingCover = false
     @State private var coverPick: PhotosPickerItem?
@@ -65,13 +65,29 @@ struct PostView: View {
     var body: some View {
         if let p = store.project(pid), let d = p.draft(of: on ?? id) ?? p.draft(of: id),
            let t = d.target(on ?? id) ?? d.target(id) ?? d.targets.first {
+            #if DEBUG && targetEnvironment(simulator)
+            if let size = DemoSeed.previewViewport {
+                GeometryReader { host in
+                    let scale = min(1, host.size.width / size.width, host.size.height / size.height)
+                    content(p, d, d.post(t), p.collection(d.cid), desktop: true)
+                        .frame(width: size.width, height: size.height)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("preview-viewport")
+                        .scaleEffect(scale)
+                        .position(x: host.size.width / 2, y: host.size.height / 2)
+                }
+            } else {
+                content(p, d, d.post(t), p.collection(d.cid))
+            }
+            #else
             content(p, d, d.post(t), p.collection(d.cid))
+            #endif
         } else {
             Color.clear
         }
     }
 
-    private func content(_ p: Project, _ d: Draft, _ post: Post, _ c: PCollection?) -> some View {
+    private func content(_ p: Project, _ d: Draft, _ post: Post, _ c: PCollection?, desktop: Bool = Dev.isMac) -> some View {
         let items = post.ids.compactMap { p.item($0) }
         let busy = post.isActive
         let remoteBlock = p.isRemote ? space.originStatus(for: p).blockReason : nil
@@ -82,15 +98,21 @@ struct PostView: View {
                     platforms(d, current: post.id, adding: remoteBlock == nil)
                     if let clip = post.clip {
                         clipPreview(p.item(clip))
+                            .frame(maxHeight: max(1, pageSize.height - 72))
                         captionCard(d, post).disabled(locked)
                         clipOptions(p, d, post).disabled(locked)
                     } else if post.isVideo {
                         MusicVideoCard(pid: pid, post: post, project: p)
                             .id("\(post.id)|\(post.frozen == true)")
+                            .frame(maxHeight: max(1, pageSize.height - 72))
                         captionCard(d, post).disabled(locked)
                         clipOptions(p, d, post).disabled(locked)
                     } else {
-                        preview(p, post, c, items, place: d.place ?? autoPlace)
+                        // The photos and the strip under them on the screen at once: on an iPad on its side the page is
+                        // wider than it is tall, and a note's 3:4 as wide as the page went off the bottom.
+                        let room = CGSize(width: max(pageSize.width - 32, 200),
+                                          height: pageSize == .zero ? .infinity : max(pageSize.height - Self.narrowChrome, 240))
+                        preview(p, post, c, items, place: d.selectedPlace ?? "", room: room)
                         PostStrip(project: p, post: post, page: $page, locked: locked) { pickPhotos(p, d) }
                         captionCard(d, post).disabled(locked)
                         options(p, d, post, c).disabled(locked)
@@ -124,23 +146,32 @@ struct PostView: View {
             }
         }
         return GeometryReader { geo in
-            if Dev.isMac, geo.size.width >= 900 {
+            if desktop, geo.size.width >= 900 {
                 VStack(spacing: 12) {
                     platforms(d, current: post.id, adding: remoteBlock == nil)
                     HStack(alignment: .top, spacing: 20) {
                         VStack(spacing: 12) {
                             if let clip = post.clip {
-                                clipPreview(p.item(clip), tall: max(geo.size.height - 80, 300))
+                                clipPreview(p.item(clip))
+                                    .padding(.bottom, 12)
                             } else if post.isVideo {
                                 MusicVideoCard(pid: pid, post: post, project: p)
                                     .id("\(post.id)|\(post.frozen == true)")
-                                    .frame(maxHeight: max(geo.size.height - 70, 300))
+                                    .padding(.bottom, 12)
                             } else {
-                                preview(p, post, c, items, place: d.place ?? autoPlace)
-                                    .frame(maxWidth: .infinity, maxHeight: max(geo.size.height - 230, 300))
+                                // All the column has over the strip, the window's whole height but the platforms and the
+                                // strip: a guessed margin left a note's 3:4 short, and 朋友圈's grid ran past the window's
+                                // bottom, under the strip.
+                                GeometryReader { g in
+                                    let room = CGSize(width: max(g.size.width - 32, 200), height: max(g.size.height, 200))
+                                    let center = (post.platform == .mo && room.width > Self.compactMomentsWidth)
+                                        || (Dev.isMac && (post.platform == .bili || post.platform == .wx))
+                                    preview(p, post, c, items, place: d.selectedPlace ?? "", room: room)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: center ? .center : .top)
+                                }
                                 PostStrip(project: p, post: post, page: $page, locked: locked) { pickPhotos(p, d) }
+                                    .padding(.bottom, 12)
                             }
-                            Spacer(minLength: 0)
                         }
                         .frame(maxWidth: .infinity)
                         ScrollView {
@@ -162,6 +193,10 @@ struct PostView: View {
             } else {
                 narrow
             }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { s in if writing == nil { pageSize = s } }
+        .safeAreaInset(edge: .bottom) {
+            if p.isRemote { RemoteTransferBar() }
         }
         .modifier(PhotoDragWatch(active: $photoDrag, enabled: !locked && !busy && post.clip == nil && !post.isVideo))
         .overlay(alignment: .bottom) {
@@ -236,7 +271,8 @@ struct PostView: View {
                     Button(busy ? "发布中" : "发布") { publishing = true }
                         .glassProminentButton()
                         .accessibilityIdentifier("openPublish")
-                        .disabled(busy || remoteBlock != nil || store.whyNotSend(post, in: p) != nil)
+                        // For overlong text, show the reason on the sheet, as the article editor does.
+                        .disabled(busy || remoteBlock != nil || (post.bodyCount?.warning == nil && store.whyNotSend(post, in: p) != nil))
                 }
             }
         }
@@ -314,23 +350,22 @@ struct PostView: View {
         }
         .draftBGM(isPresented: $bgmEditing, pid: pid, post: post)
         .sheet(isPresented: $placing) {
-            PlaceEditor(pid: pid, id: post.id, auto: autoPlace)
+            PlaceEditor(pid: pid, id: post.id)
                 .appEnv()
         }
         .task(id: post.id) {
             page = lastPhoto.flatMap { post.ids.firstIndex(of: $0) } ?? 0
         }
         .onChange(of: page) { _, i in if post.ids.indices.contains(i) { lastPhoto = post.ids[i] } }
-        .task(id: "\(post.id)|\(post.ids.prefix(12).joined(separator: ","))|\(post.styleNow.manual.location)") {
-            autoPlace = await PublishRun.place(p, post, library: library)
-        }
         .task {
             if !ready {
                 ready = true
-                if Build.testing, router.rehearsal == id {
+                #if PUBFLOW_TESTING
+                if router.rehearsal == id {
                     try? await Task.sleep(for: .seconds(1))
                     publishing = true
                 }
+                #endif
                 #if DEBUG
                 if DemoSeed.is("post-publish") || DemoSeed.is("post-mo-publish") { publishing = true }
                 if DemoSeed.is("post-caption") { captioning = true }
@@ -446,8 +481,20 @@ struct PostView: View {
 
     // MARK: preview
 
+    /// The phone's page over and under the photos: the platforms, the strip, the gaps between them and a margin.
+    static let narrowChrome: CGFloat = 156
+    private static let compactMomentsWidth: CGFloat = 600
+
+    /// The largest box of shape `r` (width / height) inside `room`.
+    static func fit(_ r: CGFloat, in room: CGSize) -> CGSize {
+        let w = min(room.width, room.height * r)
+        return CGSize(width: w.rounded(.down), height: (w / r).rounded(.down))
+    }
+
+    /// The photos as the platform shows them once posted, as large as `room` (the space for them, inside the page's
+    /// 16-point edges) allows and no larger: nothing off the window, nothing under the strip.
     @ViewBuilder
-    private func preview(_ p: Project, _ post: Post, _ c: PCollection?, _ items: [PItem], place: String) -> some View {
+    private func preview(_ p: Project, _ post: Post, _ c: PCollection?, _ items: [PItem], place: String, room: CGSize) -> some View {
         if items.isEmpty {
             ContentUnavailableView {
                 Label("未选择照片", systemImage: "photo.on.rectangle")
@@ -458,14 +505,17 @@ struct PostView: View {
             }
             .frame(height: 320)
         } else if post.platform == .mo {
-            MomentsCard(project: p, post: post, coll: c, place: place, locked: post.frozen == true,
+            let limit = room.width > Self.compactMomentsWidth ? max(PF.macPhone, room.height) : PF.macPhone
+            MomentsCard(project: p, post: post, coll: c, place: place, locked: post.frozen == true, maxHeight: room.height,
                         open: { i in viewing = ViewerStart(ids: post.ids, index: i) }, write: { writing = .body })
+                .frame(width: min(room.width, limit))
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 16)
         } else {
             let first = items[0], firstStyle = post.shownStyle(for: first.id, library: library)
             let coverKey = "\(first.id)|\(first.editKey)|\(firstStyle.hashValue)|\(post.aspect.rawValue)"
             let cover = drawnCover[coverKey] ?? RenderedPreview.shape(of: first, style: firstStyle, aspect: post.aspect, frame: 1)
-            TabView(selection: $page) {
+            let pages = TabView(selection: $page) {
                 ForEach(items.indices, id: \.self) { i in
                     LivePhotoPlayer(item: items[i], style: post.shownStyle(for: items[i].id, library: library), aspect: post.aspect, frame: i + 1,
                                     sends: post.keepsLive) {
@@ -484,33 +534,44 @@ struct PostView: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .aspectRatio(min(max(cover, 0.75), 4.0 / 3), contentMode: .fit)
-            .frame(maxWidth: .infinity)
-            // A photo is a rectangle (UI-SPEC: 照片圆角 0); paged inside its own width.
-            .clipped()
-            .overlay(alignment: .topTrailing) {
-                if items.count > 1 {
-                    Text(verbatim: "\(min(page, items.count - 1) + 1)/\(items.count)")
-                        .font(.caption.weight(.medium))
-                        .monospacedDigit()
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .glassBackground(in: .capsule)
-                        .padding(10)
-                }
+            switch post.platform {
+            case .dy, .bili, .wx:
+                PhotoFeedPreview(post: post, items: items, room: room, cover: cover, page: page,
+                                 open: { index in viewing = ViewerStart(ids: post.ids, index: index) }) { pages }
+                    .id(post.id)
+            default:
+                let box = Self.fit(min(max(cover, 0.75), 4.0 / 3), in: room)
+                pages
+                    .frame(width: box.width, height: box.height)
+                    .clipped()
+                    .overlay { Rectangle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false) }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("post-frame")
+                    .overlay(alignment: .topTrailing) {
+                        if items.count > 1 {
+                            Text(verbatim: "\(min(page, items.count - 1) + 1)/\(items.count)")
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .glassBackground(in: .capsule)
+                                .padding(10)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
         }
     }
 
     /// The video, playing as it goes out (its own shape, between 9:16 and 16:9), or why it cannot.
     @ViewBuilder
-    private func clipPreview(_ video: PItem?, tall: CGFloat = 520) -> some View {
+    private func clipPreview(_ video: PItem?) -> some View {
         if let video {
             // The large picture of a 发布稿, like the photos' (UI-SPEC §10: 大图圆角 0); on the Mac's wide window as tall as
             // the window allows.
             ClipPlayer(item: video)
-                .frame(maxWidth: .infinity, maxHeight: tall)
+                .frame(maxWidth: .infinity)
                 .clipped()
                 .padding(.horizontal, 16)
         } else {
@@ -653,6 +714,12 @@ struct PostView: View {
                 .padding(.horizontal, 14)
                 .frame(minHeight: 46)
                 Divider().padding(.leading, 14)
+            }
+            if let count = post.bodyCount, count.count > 0 {
+                BodyCounter(value: count)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
             }
             TextField(mo ? "添加文案" : "添加正文", text: captionText(post, \.body), axis: .vertical)
                 .lineLimit(mo ? 3...10 : 4...14)
@@ -812,14 +879,13 @@ struct WhoCanSee: View {
 extension PostView {
 
     private func placeRow(_ d: Draft) -> some View {
-        let place = d.place ?? autoPlace
-        return Button {
+        Button {
             placing = true
         } label: {
             HStack(spacing: 8) {
                 Text("地点").foregroundStyle(.primary)
                 Spacer()
-                Text(place.isEmpty ? "不添加" : place).foregroundStyle(.secondary).lineLimit(1)
+                Text(d.selectedPlace ?? "不添加").foregroundStyle(.secondary).lineLimit(1)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 14)
@@ -835,8 +901,6 @@ struct PlaceEditor: View {
     let pid: UUID
     /// The platform it was opened on.
     let id: UUID
-    /// Where the photos were taken (`PublishRun.place`): what the 发布稿 goes with while nothing else was set.
-    let auto: String
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var library: PhotoLibrary
     @Environment(\.dismiss) private var dismiss
@@ -845,7 +909,6 @@ struct PlaceEditor: View {
     /// The names of where the photos were taken, the closest first.
     @State private var spots: [String] = []
     @State private var looking = true
-    @State private var ready = false
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -902,6 +965,7 @@ struct PlaceEditor: View {
                     }
                 }
             }
+            .macSheetFit()
             .navigationTitle("地点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -911,44 +975,42 @@ struct PlaceEditor: View {
                 }
             }
         }
-        // Turned on with no name yet: straight to typing one.
-        .onChange(of: on) { _, now in if now, name.isEmpty, ready { typing = true } }
-        .task { await start() }
+        .onAppear {
+            name = d?.selectedPlace ?? ""
+            on = !name.isEmpty
+        }
+        .task(id: on) {
+            if on, looking { await loadSuggestions() }
+        }
         .presentationDetents([.medium, .large])
         .presentationBackground(Color(.systemGroupedBackground))
     }
 
-    /// As the 发布稿 has it now: on with its name, or with where the photos were taken; off when turned off before (the
-    /// name of where they were taken waiting in the field) or nothing is known. Then the names around the photos.
-    private func start() async {
-        guard !ready, let p = store.project(pid), let post = p.post(id) else { return }
-        let set = p.draft(of: id)?.place
-        on = !(set ?? auto).isEmpty
-        name = set.flatMap { $0.isEmpty ? nil : $0 } ?? auto
-        ready = true
+    private func loadSuggestions() async {
+        guard let p = store.project(pid), let post = p.post(id) else { return }
         var out: [String] = []
         func add(_ s: String) {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty, !out.contains(t), out.count < 8 { out.append(t) }
         }
-        // What was typed in 样式 → 信息 and where the first photos were taken (what goes when nothing is set), then the
-        // places around each photo, in full.
         add(post.isClip ? "" : post.styleNow.manual.location)
-        add(auto)
         spots = out
         for item in (post.clip.map { [$0] } ?? Array(post.ids.prefix(12))).compactMap({ p.item($0) }) {
-            let info = await PhotoInfoCache.shared.info(for: item, library: library, geocode: false)
-            guard let la = info.lat, let lo = info.lon else { continue }
-            for s in await PhotoInfoCache.shared.spots(la, lo) { add(s) }
+            guard !Task.isCancelled, out.count < 8 else { break }
+            let info = await PhotoInfoCache.shared.info(for: item, library: library)
+            if let area = PublishRun.area(info.place) { add(area) }
+            if let latitude = info.lat, let longitude = info.lon {
+                for spot in await PhotoInfoCache.shared.spots(latitude, longitude) { add(spot) }
+            }
+            guard !Task.isCancelled else { return }
             spots = out
         }
-        looking = false
+        if !Task.isCancelled { looking = false }
     }
 
     private func finish() {
         let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Off, or on with no name: none. Where the photos were taken: nil, so it follows them as before.
-        let value: String? = !on || typed.isEmpty ? "" : (typed == auto ? nil : typed)
+        let value = on ? typed : ""
         if let did = store.project(pid)?.draft(of: id)?.id {
             store.updateDraft(pid, did) { $0.place = value }
         }
@@ -1129,6 +1191,7 @@ struct PostStrip: View {
                         }
                     }
                 }
+                .accessibilityIdentifier("post-strip")
                 .onChange(of: page) { _, p in
                     guard post.ids.indices.contains(p) else { return }
                     withAnimation { proxy.scrollTo(post.ids[p], anchor: .center) }
@@ -1160,6 +1223,8 @@ struct MomentsCard: View {
     var place = ""
     /// Gone out: looked at, not reordered.
     var locked = false
+    /// The most the card may be tall (the room on the page): in a short window the photos are smaller, the text is not.
+    var maxHeight: CGFloat = .infinity
     /// A cell tapped: the full-screen preview on that photo.
     var open: (Int) -> Void = { _ in }
     var write: () -> Void = {}
@@ -1167,6 +1232,8 @@ struct MomentsCard: View {
     @EnvironmentObject private var library: PhotoLibrary
     /// The text column's width: the photos take it, three a row.
     @State private var columnWidth: CGFloat = 0
+    /// The card's height but the photos' (name, text, place, 刚刚, padding), measured.
+    @State private var besides: CGFloat = 0
 
     private static let link = Color(hex: 0x576B95)
 
@@ -1182,6 +1249,7 @@ struct MomentsCard: View {
                 Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(Self.link)
                 if !post.caption.body.isEmpty {
                     Text(post.caption.body).font(.subheadline).lineSpacing(3).lineLimit(6)
+                        .fixedSize(horizontal: false, vertical: Dev.isMac)
                         .contentShape(Rectangle())
                         .onTapGesture(perform: write)
                 }
@@ -1192,30 +1260,58 @@ struct MomentsCard: View {
                 }
                 Text("刚刚").font(.caption).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
         }
         .padding(14)
         .background(PF.card, in: RoundedRectangle(cornerRadius: PF.cardRadius, style: .continuous))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            let b = (h - gridHeight(items, cell: cellSide(items))).rounded()
+            if abs(b - besides) > 0.5 { besides = b }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("moments-\(items.count)")
     }
 
-    /// A cell's side: three a row across the text column, with WeChat's narrow gaps.
-    private var cell: CGFloat { columnWidth > 0 ? max(56, ((columnWidth - 8) / 3).rounded(.down)) : 84 }
+    /// A cell's side: three a row across the text column, with WeChat's narrow gaps; smaller when the card would be
+    /// taller than `maxHeight`.
+    private func cellSide(_ items: [PItem]) -> CGFloat {
+        let wide = columnWidth > 0 ? max(56, ((columnWidth - 8) / 3).rounded(.down)) : 84
+        guard maxHeight.isFinite, besides > 0 else { return wide }
+        let room = maxHeight - besides
+        let rows = CGFloat(items.count == 1 ? 2 : items.count == 4 ? 2 : (items.count + 2) / 3)
+        // One photo: a square of two cells, as tall as it is wide when upright, as tall as wide ÷ its shape when sideways.
+        let tall = items.count == 1 ? (room * max(single(items), 1) - 4) / 2 : (room - (rows - 1) * 4) / rows
+        return max(40, min(wide, tall.rounded(.down)))
+    }
+
+    /// One photo's shape, drawn larger than a cell.
+    private func single(_ items: [PItem]) -> CGFloat {
+        guard let it = items.first else { return 1 }
+        return max(0.4, min(2.5, RenderedPreview.shape(of: it, style: post.frameStyle(for: it.id), aspect: post.aspect, frame: 1)))
+    }
+
+    /// How tall the photos are with cells `cell` on a side.
+    private func gridHeight(_ items: [PItem], cell: CGFloat) -> CGFloat {
+        if items.isEmpty { return 0 }
+        if items.count == 1 { let side = cell * 2 + 4; return single(items) >= 1 ? side / single(items) : side }
+        let rows = CGFloat(items.count == 4 ? 2 : (items.count + 2) / 3)
+        return rows * cell + (rows - 1) * 4
+    }
 
     /// As WeChat lays them out: one photo larger in its own shape, four two by two, else three a row.
     @ViewBuilder
     private func grid(_ items: [PItem]) -> some View {
+        let cell = cellSide(items)
         if items.count == 1, let it = items.first {
-            let r = max(0.4, min(2.5, RenderedPreview.shape(of: it, style: post.frameStyle(for: it.id), aspect: post.aspect, frame: 1)))
+            let r = single(items)
             let side = cell * 2 + 4
             photo(it, 0, w: r >= 1 ? side : side * r, h: r >= 1 ? side / r : side, pixels: 480)
         } else {
             let cols = items.count == 4 ? 2 : 3
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: 4), count: cols), alignment: .leading, spacing: 4) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, it in
-                    photo(it, i, w: cell, h: cell, pixels: 300)
+                    photo(it, i, w: cell, h: cell, pixels: cell > 150 ? 720 : 300)
                 }
             }
         }
@@ -1384,7 +1480,7 @@ struct PostPhotoPicker: View {
                 }
             }
             .navigationTitle("选图")
-            .navigationSubtitle(albumOn ? "" : "\(chosen.count)/\(limit)")
+            .navigationSubtitle(albumOn || Dev.isMac ? "" : "\(chosen.count)/\(limit)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消", systemImage: "xmark") { dismiss() } }
@@ -1398,6 +1494,14 @@ struct PostPhotoPicker: View {
                         .pickerStyle(.segmented)
                         .frame(width: 170)
                         .accessibilityIdentifier("pick-source")
+                    }
+                } else if Dev.isMac {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 0) {
+                            Text("选图").font(.headline)
+                            Text(verbatim: "\(chosen.count)/\(limit)")
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1466,6 +1570,7 @@ struct PostPhotoPicker: View {
                 albums = library.pictureAlbums()
             }
         }
+        .macSheetLarge()
     }
 
     // MARK: 项目
@@ -1495,7 +1600,9 @@ struct PostPhotoPicker: View {
         }
     }
 
-    private static let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
+    /// Three across on the phone; on the Mac's large sheet as many as its width takes (`macSheetLarge`).
+    private static let columns = Dev.isMac ? [GridItem(.adaptive(minimum: 170), spacing: 3)]
+                                           : Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
 
     /// 划选 over either grid: as far as the platform takes, said as a tap past it says it.
     private func swipePick(count: Int, id: @escaping (Int) -> String, limit: Int, set: @escaping ([String]) -> Void) -> SwipePick {
@@ -1650,21 +1757,28 @@ struct PostPhotoPicker: View {
                 Text("未选择照片").font(.footnote).foregroundStyle(.secondary)
                     .frame(height: 50)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(Array(chosen.enumerated()), id: \.element) { k, pick in
-                                if let it = p.item(pick) ?? fromAlbum[pick] {
-                                    trayCell(it, at: k)
-                                        .id(pick)
+                GeometryReader { space in
+                    let gap: CGFloat = 4
+                    let margin: CGFloat = 14
+                    let slots = CGFloat(max(1, min(post.platform.limit, Platform.xhs.limit)))
+                    let width = (space.size.width - 2 * margin - (slots - 1) * gap) / slots
+                    let side = Dev.isMac ? min(52, max(36, floor(width) - 6)) : 52
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: Dev.isMac) {
+                            HStack(spacing: gap) {
+                                ForEach(Array(chosen.enumerated()), id: \.element) { index, pick in
+                                    if let item = p.item(pick) ?? fromAlbum[pick] {
+                                        trayCell(item, at: index, side: side)
+                                            .id(pick)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, margin)
+                            .padding(.top, 8)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                    }
-                    .onChange(of: chosen.count) { old, new in
-                        if new > old, let last = chosen.last { withAnimation { proxy.scrollTo(last, anchor: .trailing) } }
+                        .onChange(of: chosen.count) { old, new in
+                            if new > old, let last = chosen.last { withAnimation { proxy.scrollTo(last, anchor: .trailing) } }
+                        }
                     }
                 }
             }
@@ -1676,12 +1790,12 @@ struct PostPhotoPicker: View {
         .accessibilityIdentifier("pick-tray")
     }
 
-    private func trayCell(_ it: PItem, at k: Int) -> some View {
+    private func trayCell(_ it: PItem, at k: Int, side: CGFloat) -> some View {
         // The × sits beside the draggable photo, not inside it: right after a long-press menu, a tap on a button inside
         // a draggable view could be lost.
         ZStack(alignment: .topTrailing) {
             ItemThumb(item: it, side: 200)
-                .frame(width: 52, height: 52)
+                .frame(width: side, height: side)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture { previewing = it }
@@ -1800,6 +1914,16 @@ enum Picks {
 
 // MARK: - caption
 
+struct BodyCounter: View {
+    let value: BodyCount
+
+    var body: some View {
+        Text(verbatim: "\(value.field) \(value.count)/\(value.limit)")
+            .font(.caption).monospacedDigit()
+            .foregroundStyle(value.count > value.limit ? Color.red : Color.secondary)
+    }
+}
+
 struct TopicsEditor: View {
     let pid: UUID
     let id: UUID
@@ -1862,6 +1986,7 @@ struct TopicsEditor: View {
                         }
                     }
                 }
+                .macSheetFit()
                 .navigationTitle("话题")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -2049,8 +2174,6 @@ enum CaptionAgent {
         var model = ""
     }
 
-    /// What the agent writes for post `id`, or a message to show when it did not work. It is told the project, the
-    /// collection, the date, the film and the place (`facts`), what the author noted and what is written already.
     @MainActor
     static func ask(store: Store, library: PhotoLibrary, pid: UUID, id: UUID) async -> (Written?, String?) {
         let models = SubscriptionModels.shared
@@ -2061,10 +2184,10 @@ enum CaptionAgent {
         let f = DateFormatter()
         f.dateFormat = "yyyy年M月d日"
         let noted = post.caption.note.isEmpty ? (c?.caption.note ?? "") : post.caption.note
-        let (places, films) = await facts(p, post, library: library)
-        let note = [noted, places.isEmpty ? "" : "地点：" + places.joined(separator: "、")].filter { !$0.isEmpty }
+        let place = p.draft(of: post.id)?.placeForPublishing(on: post.platform)
+        let note = [noted, place.map { "地点：" + $0 } ?? ""].filter { !$0.isEmpty }
             .joined(separator: "\n")
-        let stock = (c?.stock).flatMap { $0.isEmpty ? nil : $0 } ?? films.first
+        let stock = await film(p, post, library: library)
         let input = [
             c.map { "合集：" + $0.name }, "项目：" + p.name, dates.min().map { "拍摄日期：" + f.string(from: $0) },
             stock.map { "胶卷：\($0)（不一定要提）" }, "作者想说的：" + (note.isEmpty ? "（没写）" : note),
@@ -2132,24 +2255,17 @@ enum CaptionAgent {
         """
     }
 
-    /// Where the photos were taken and on what film: what was typed for the post (样式 → 信息) first, then what the
-    /// photos carry (the roll's film, the place read from where they were taken); a few of each.
     @MainActor
-    static func facts(_ p: Project, _ post: Post, library: PhotoLibrary) async -> (places: [String], films: [String]) {
-        var places: [String] = [], films: [String] = []
-        func add(_ s: String?, to list: inout [String]) {
-            guard let s = s?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, !list.contains(s) else { return }
-            list.append(s)
+    private static func film(_ project: Project, _ post: Post, library: PhotoLibrary) async -> String? {
+        if let stock = project.collection(post.cid)?.stock, !stock.isEmpty { return stock }
+        let manual = post.styleNow.manual.film.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty { return manual }
+        for item in post.ids.prefix(12).compactMap({ project.item($0) }) {
+            let info = await PhotoInfoCache.shared.info(for: item, library: library, geocode: false)
+            if let stock = (item.film ?? info.film)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !stock.isEmpty { return stock }
         }
-        let typed = post.styleNow.manual
-        add(typed.location, to: &places)
-        add(typed.film, to: &films)
-        for item in post.ids.prefix(12).compactMap({ p.item($0) }) where places.count < 3 || films.count < 2 {
-            let info = await PhotoInfoCache.shared.info(for: item, library: library)
-            add(info.place, to: &places)
-            add(item.film ?? info.film, to: &films)
-        }
-        return (Array(places.prefix(3)), Array(films.prefix(2)))
+        return nil
     }
 
     static func fill(_ caption: inout Caption, with w: Written, platform: Platform, fill: Bool) -> [String] {
@@ -2608,7 +2724,7 @@ enum PostStatus {
     static func later(_ at: Date, _ s: PubPlatform) -> String {
         let f = DateFormatter()
         f.dateFormat = "M月d日 HH:mm"
-        return f.string(from: at) + " 的重新发布" + (s.takenBack ? "已撤回" : s.dryRunDone ? "为试运行" : "未发出")
+        return f.string(from: at) + " 的重新发布" + (s.takenBack ? "已撤回" : Build.testing && s.dryRunDone ? "为试运行" : "未发出")
     }
 
     /// What a 发布机 is doing with a post on its way: "排队 · 前面还有 2 条", "试运行，只填写、不发布", "正在撤回".
@@ -2670,7 +2786,7 @@ enum PostStatus {
     static func note(_ post: Post) -> (icon: String, color: Color, text: String, machine: Bool)? {
         guard !post.isDraft, let r = post.shown else { return nil }
         // A 试运行 that stopped before the Post button: done, in the 发布机's plain words (as the 发布 sheet shows it).
-        if let s = r.state(post.platform), s.dryRunDone { return ("checkmark.circle.fill", PF.ok, s.message ?? "试运行完成", false) }
+        if Build.testing, let s = r.state(post.platform), s.dryRunDone { return ("checkmark.circle.fill", PF.ok, s.message ?? stateText(s), false) }
         if let s = r.state(post.platform), s.published, let said = s.message, !said.isEmpty {
             return ("checkmark.circle.fill", PF.ok, said, false)
         }

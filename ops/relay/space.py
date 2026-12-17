@@ -7,6 +7,8 @@ Loaded modularly by relay.py for /api/space/* routes. Standard library only.
 - Full-size previews, originals, video proxies, and temporary assets are deleted
   immediately upon client retrieval (with short TTL fallback for abandoned ones).
 """
+import base64
+import calendar
 import errno
 import gzip
 import hashlib
@@ -21,6 +23,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zlib
 
 SPACE_ID_RE = re.compile(r"^[a-z0-9_-]{4,64}$")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -36,6 +40,25 @@ def _valid_item_id(item_id):
         and ".." not in item_id
     )
 
+
+def _moves(method, parts):
+    """Whether a request moves files: "up" (thumbnails, 水印, assets, an original handed over, a post's files sent to
+    another 发布机, or asking a device for an original), "down" (taking any of them, a project's catalog or the 水印 list),
+    or None (the project list, status, heartbeats). Past the month a request with a body over relay.SMALL_BODY counts as
+    "up" whatever it is (handle())."""
+    if not parts:
+        return None
+    if parts[0] == "relay":
+        return "up" if method == "PUT" else "down" if method == "GET" and "files" in parts else None
+    if method == "PUT":
+        return None if parts[0] == "projects" and len(parts) == 2 else "up"
+    if method == "POST":
+        return "up" if parts == ["media", "request"] else None
+    if method == "GET" and (parts[0] in ("media", "markfiles", "assets", "marks") or (parts[0] == "transfers" and len(parts) == 2)
+                            or (parts[0] == "projects" and len(parts) >= 2)):
+        return "down"
+    return None
+
 MAX_CATALOG_BYTES = 16 * 1024 * 1024
 MAX_BUNDLE_BYTES = 6 * 1024 * 1024
 MAX_ASSET_BYTES = 50 * 1024 * 1024
@@ -49,6 +72,103 @@ ASSET_TTL_S = float(os.environ.get("PUBFLOW_ASSET_TTL_S", "1800"))
 PULL_WAIT_MAX_S = 55.0
 RENDEZVOUS_WAIT_S = float(os.environ.get("PUBFLOW_RENDEZVOUS_WAIT_S", "45"))
 MUTATE_WAIT_S = float(os.environ.get("PUBFLOW_MUTATE_WAIT_S", "8"))
+# Long-term storage (projects, 我的水印, commands under spaces/<id>/): each space's own limit (not the owner's), and what
+# the whole disk keeps free for everything else. Temporary files (transfers, assets) only keep DISK_RESERVE free, as
+# relay.py does for a post's files, so posts go on when long-term storage has filled the disk to its floor.
+# Unset (every relay but the official one): no limit and no floor.
+STORE_LIMIT = float(os.environ.get("PUBFLOW_SPACE_STORE_MB") or 0) * 1e6
+DISK_FLOOR = float(os.environ.get("PUBFLOW_DISK_FLOOR_GB") or 0) * 1e9
+DISK_RESERVE = 1024 ** 3
+LONG_TERM = ("projects", "marks", "commands")
+# What one device keeps waiting at once (pull/wait): one is normal, a few cover a restart; more only hold threads.
+PULLS_PER_MEMBER = 3
+
+# Signing in with Apple. Off unless PUBFLOW_APPLE_AUDIENCES names the App's bundle ids or
+# PUBFLOW_APPLE_SERVICES_ID the Mac's web sign-in: then an Apple account that has a space here signs in to it. A space
+# for one that has none only with PUBFLOW_SIGNUPS=open, within the limits below (one Apple account, one space).
+APPLE_ISSUER = "https://appleid.apple.com"
+APPLE_KEYS_URL = os.environ.get("PUBFLOW_APPLE_KEYS_URL", "https://appleid.apple.com/auth/keys")
+APPLE_AUTHORIZE_URL = os.environ.get("PUBFLOW_APPLE_AUTHORIZE_URL", "https://appleid.apple.com/auth/authorize")
+APPLE_AUDIENCES = frozenset(filter(None, (os.environ.get("PUBFLOW_APPLE_AUDIENCES") or "").split(",")))
+APPLE_SERVICES_ID = os.environ.get("PUBFLOW_APPLE_SERVICES_ID") or ""
+APP_SCHEME = os.environ.get("PUBFLOW_APP_SCHEME") or "oneflow"
+SIGNUPS = os.environ.get("PUBFLOW_SIGNUPS") == "open"
+SIGNUPS_PER_SOURCE_DAY = int(os.environ.get("PUBFLOW_SIGNUPS_PER_SOURCE_DAY") or 20)
+SIGNUPS_PER_DAY = int(os.environ.get("PUBFLOW_SIGNUPS_PER_DAY") or 200)
+SPACES_MAX = int(os.environ.get("PUBFLOW_SPACES_MAX") or 300)
+PUBLISHERS_PER_SPACE = 10
+MEMBERS_PER_SPACE = 50
+KINDS = ("macmini", "macbook", "imac", "mac", "ipad", "iphone")
+SHA256_INFO = bytes.fromhex("3031300d060960864801650304020105000420")  # PKCS#1 v1.5 DigestInfo for SHA-256
+_apple_keys = {"at": 0.0, "tried": 0.0, "keys": {}}
+
+
+def _b64url(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _apple_key(kid):
+    """Apple's public key `kid` as (n, e). The list is kept 6 hours; a key not in it fetches it again, once a minute
+    at most."""
+    c, t = _apple_keys, time.time()
+    if t - c["at"] > 6 * 3600 or (kid not in c["keys"] and t - c["tried"] > 60):
+        c["tried"] = t
+        try:
+            with urllib.request.urlopen(APPLE_KEYS_URL, timeout=10) as r:
+                keys = json.loads(r.read(1 << 20))["keys"]
+            c["keys"] = {k["kid"]: (int.from_bytes(_b64url(k["n"]), "big"), int.from_bytes(_b64url(k["e"]), "big"))
+                         for k in keys if k.get("kty") == "RSA"}
+            c["at"] = t
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return c["keys"].get(kid)
+
+
+def apple_subject(token, audiences, nonce):
+    """The Apple account (`sub`) an Apple identity token names, when Apple signed it for one of `audiences` with this
+    `nonce` and it is still good; otherwise None."""
+    try:
+        head, body, sig = token.split(".")
+        h, claims, sig = json.loads(_b64url(head)), json.loads(_b64url(body)), _b64url(sig)
+        key = h.get("alg") == "RS256" and _apple_key(h.get("kid"))
+        if not key:
+            return None
+        n, e = key
+        k = (n.bit_length() + 7) // 8
+        s = int.from_bytes(sig, "big")
+        info = SHA256_INFO + hashlib.sha256(f"{head}.{body}".encode()).digest()
+        if len(sig) != k or s >= n or not hmac.compare_digest(
+                pow(s, e, n).to_bytes(k, "big"), b"\x00\x01" + b"\xff" * (k - len(info) - 3) + b"\x00" + info):
+            return None
+        t = time.time()
+        good = (claims.get("iss") == APPLE_ISSUER and claims.get("aud") in audiences
+                and float(claims["exp"]) > t - 60 and float(claims["iat"]) < t + 300
+                and hmac.compare_digest(str(claims.get("nonce", "")), nonce)
+                and isinstance(claims.get("sub"), str) and claims["sub"])
+        return claims["sub"] if good else None
+    except (ValueError, TypeError, AttributeError, KeyError, UnicodeError):
+        return None
+
+
+PROJECTS_TABLE = """
+CREATE TABLE IF NOT EXISTS space_projects(
+    id TEXT NOT NULL,
+    space TEXT NOT NULL,
+    origin_member TEXT NOT NULL,
+    name TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    item_count INTEGER NOT NULL,
+    video_count INTEGER NOT NULL,
+    collection_count INTEGER NOT NULL,
+    draft_count INTEGER NOT NULL,
+    cover_item TEXT,
+    thumb_bundles INTEGER NOT NULL DEFAULT 0,
+    volumes TEXT,
+    updated REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(space, id)
+);
+"""
 
 
 def _digest(value):
@@ -165,6 +285,17 @@ def _write_json(path, value, *, private=False):
     os.replace(tmp, path)
 
 
+def _tree_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
 def _parse_pfpack(blob):
     """Validate a .pfpack bundle and return {item_id: (offset, length)}."""
     if len(blob) < 8 or blob[:4] != PFPACK_MAGIC:
@@ -217,12 +348,31 @@ class SpaceHub:
         self.transfers = {}     # tid -> transfer_dict
         self.assembling = set()
         self.member_heartbeat_s = {}  # member_id -> client-reported heartbeat interval (s)
+        self.apple_waits = {}    # Mac sign-in started: state -> {"challenge", "nonce", "at"}
+        self.apple_tickets = {}  # Mac sign-in done at Apple: ticket -> {"sub", "challenge", "at"}
+        self.apple_nonces = {}   # nonces the App's own sign-ins used (each once): nonce -> time
         self._init_db()
+        self.stored = self._measure()  # space_id -> bytes of long-term storage, kept up by each write and cleanup()
+
+    DISABLED = {"error": "这个空间已被停用。", "code": "space_disabled"}
 
     def _init_db(self):
         with self.lock, self.registry.db:
             db = self.registry.db
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS space_accounts(
+                    provider TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    space TEXT NOT NULL UNIQUE,
+                    created REAL NOT NULL,
+                    PRIMARY KEY(provider, subject)
+                );
+                CREATE TABLE IF NOT EXISTS signups(
+                    day TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    n INTEGER NOT NULL,
+                    PRIMARY KEY(day, source)
+                );
                 CREATE TABLE IF NOT EXISTS spaces(
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -265,28 +415,23 @@ class SpaceHub:
                     device_kind TEXT,
                     member_id TEXT
                 );
-                CREATE TABLE IF NOT EXISTS space_projects(
-                    id TEXT PRIMARY KEY,
-                    space TEXT NOT NULL,
-                    origin_member TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
-                    item_count INTEGER NOT NULL,
-                    video_count INTEGER NOT NULL,
-                    collection_count INTEGER NOT NULL,
-                    draft_count INTEGER NOT NULL,
-                    cover_item TEXT,
-                    thumb_bundles INTEGER NOT NULL DEFAULT 0,
-                    volumes TEXT,
-                    updated REAL NOT NULL,
-                    deleted INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS idx_space_projects_space ON space_projects(space, deleted);
-            """)
+            """ + PROJECTS_TABLE + "CREATE INDEX IF NOT EXISTS idx_space_projects_space ON space_projects(space, deleted);")
+            self._key_projects_by_space_locked()
             db.execute("CREATE TEMP TABLE IF NOT EXISTS space_invite_delivery(id TEXT PRIMARY KEY, token TEXT NOT NULL)")
             cols = {r["name"] for r in db.execute("PRAGMA table_info(spaces)")}
             if "lan_key" not in cols:
                 db.execute("ALTER TABLE spaces ADD COLUMN lan_key TEXT")
+            if "disabled" not in cols:
+                db.execute("ALTER TABLE spaces ADD COLUMN disabled REAL")
+            # A 交稿钥匙 a space member took for a 发布机 of its space (POST publishers/<id>/device) goes with that member.
+            if "space_member" not in {r["name"] for r in db.execute("PRAGMA table_info(devices)")}:
+                db.execute("ALTER TABLE devices ADD COLUMN space_member TEXT")
+            # Apple accounts and sources are kept only as keyed hashes; the key never leaves this database.
+            row = db.execute("SELECT value FROM meta WHERE key='account_salt'").fetchone()
+            if not row:
+                row = {"value": secrets.token_hex(32)}
+                db.execute("INSERT INTO meta VALUES ('account_salt', ?)", (row["value"],))
+            self.salt = bytes.fromhex(row["value"])
             row = db.execute("SELECT value FROM meta WHERE key='default_space'").fetchone()
             if row:
                 self.default_space = row["value"]
@@ -303,6 +448,22 @@ class SpaceHub:
             db.execute("INSERT OR IGNORE INTO publisher_spaces VALUES (?,?)", (self.registry.owner, self.default_space))
             self._expire_invites_locked(restart=True)
         os.makedirs(self.space_root(self.default_space), exist_ok=True)
+
+    def _key_projects_by_space_locked(self):
+        """Projects used to be keyed by their id alone: a project with the same id from another space overwrote this
+        one's row. Moved once to (space, id), every row kept."""
+        db = self.registry.db
+        cols = list(db.execute("PRAGMA table_info(space_projects)"))
+        if sorted((r["pk"], r["name"]) for r in cols if r["pk"]) == [(1, "space"), (2, "id")]:
+            return
+        names = ",".join(r["name"] for r in cols)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("ALTER TABLE space_projects RENAME TO space_projects_by_id")
+        db.execute(PROJECTS_TABLE)
+        db.execute(f"INSERT INTO space_projects({names}) SELECT {names} FROM space_projects_by_id")
+        db.execute("DROP TABLE space_projects_by_id")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_space_projects_space ON space_projects(space, deleted)")
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('projects_pk_space', ?)", (str(time.time()),))
 
     def _ensure_space_lan_key_locked(self, space_id):
         row = self.registry.db.execute("SELECT lan_key FROM spaces WHERE id=?", (space_id,)).fetchone()
@@ -333,6 +494,39 @@ class SpaceHub:
     def mark_file_path(self, space_id, sha):
         return os.path.join(self.space_root(space_id), "marks", "files", sha)
 
+    def _store_room(self, space_id, delta):
+        """Whether long-term storage takes `delta` more bytes for this space: None, or the refusal (reply args)."""
+        if delta <= 0:
+            return None
+        if DISK_FLOOR and shutil.disk_usage(self.data_dir).free < DISK_FLOOR + delta:
+            return 507, {"error": "官方服务器的存储快满了，暂停保存新的缩略图和项目；发稿不受影响。", "code": "disk_full"}
+        if STORE_LIMIT and space_id != self.default_space and self.stored.get(space_id, 0) + delta > STORE_LIMIT:
+            return 507, {"error": f"官方服务器上的存储已满 {STORE_LIMIT / 1e6:g} MB，关掉几个项目的共享能腾出地方。",
+                         "code": "space_storage_full"}
+        return None
+
+    def _temp_room(self, n):
+        """Temporary files (an original handed over, assets): only the last DISK_RESERVE of the disk is kept back."""
+        if shutil.disk_usage(self.data_dir).free < n + DISK_RESERVE:
+            return 507, {"error": "insufficient storage"}
+        return None
+
+    def _write_long_term_locked(self, handler, space_id, path, data):
+        """Writes one long-term file in place of what was there, within the space's storage. True when written;
+        otherwise the refusal has been sent. Hold self.lock."""
+        old = os.path.getsize(path) if os.path.isfile(path) else 0
+        refused = self._store_room(space_id, len(data) - old)
+        if refused:
+            handler.reply(*refused)
+            return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{secrets.token_hex(4)}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        self.stored[space_id] = max(0, self.stored.get(space_id, 0) + len(data) - old)
+        return True
+
     def space_for_publisher_locked(self, pub_id):
         """The space this 发布机 is recorded in, or None: one in no space belongs to nobody's (never the owner's)."""
         row = self.registry.db.execute("SELECT space FROM publisher_spaces WHERE publisher=?", (pub_id,)).fetchone()
@@ -341,6 +535,25 @@ class SpaceHub:
     def register_publisher_locked(self, pub_id, space_id):
         """Record a new 发布机 in a space, in the same transaction that made it. Hold self.lock."""
         self.registry.db.execute("INSERT OR REPLACE INTO publisher_spaces VALUES (?,?)", (pub_id, space_id))
+
+    def space_state_locked(self, space_id):
+        """(the account its traffic counts to, whether it is stopped) for a space. A space made by signing in counts
+        to its Apple account, so deleting it and signing in again keeps the month's use. Hold self.lock."""
+        row = self.registry.db.execute("""SELECT s.disabled, a.subject FROM spaces s
+                                          LEFT JOIN space_accounts a ON a.space=s.id WHERE s.id=?""", (space_id,)).fetchone()
+        if not row:
+            return space_id, False
+        return ("u_" + row["subject"][:16] if row["subject"] else space_id), row["disabled"] is not None
+
+    def _forget_publishers_locked(self, pubs):
+        """Remove these 发布机 and every key of theirs (paired phones, 交稿钥匙). Their folders are the caller's."""
+        db = self.registry.db
+        for p in pubs:
+            db.execute("DELETE FROM delivery WHERE id IN (SELECT id FROM pairings WHERE publisher=?)", (p,))
+            for table, col in (("pairings", "publisher"), ("devices", "publisher"), ("publisher_spaces", "publisher"),
+                               ("publishers", "id")):
+                db.execute(f"DELETE FROM {table} WHERE {col}=?", (p,))
+            db.execute("UPDATE space_members SET publisher_id=NULL WHERE publisher_id=?", (p,))
 
     def _online_window_for_locked(self, member_id):
         hb = self.member_heartbeat_s.get(member_id)
@@ -405,8 +618,12 @@ class SpaceHub:
                 d = db.execute("SELECT revoked FROM devices WHERE id=?", (m["device_id"],)).fetchone()
                 if d and d["revoked"]:
                     return 401, {"error": "revoked"}
+            account, stopped = self.space_state_locked(m["space"])
+            if stopped:
+                return 403, dict(self.DISABLED)
             return 200, {
                 "space": m["space"],
+                "account": account,
                 "member": m["id"],
                 "role": "member",
                 "publisher": m["publisher_id"],
@@ -421,6 +638,9 @@ class SpaceHub:
         space_id = self.space_for_publisher_locked(pub)
         if space_id is None:
             return 403, {"error": "no_space"}
+        account, stopped = self.space_state_locked(space_id)
+        if stopped:
+            return 403, dict(self.DISABLED)
         linked = None
         if role == "worker":
             linked = db.execute(
@@ -434,6 +654,7 @@ class SpaceHub:
             ).fetchone()
         return 200, {
             "space": space_id,
+            "account": account,
             "member": linked["id"] if linked else None,
             "role": role,
             "publisher": pub,
@@ -512,6 +733,13 @@ class SpaceHub:
         with self.lock, self.registry.db:
             self._expire_invites_locked()
             self._prune_pulls_locked()
+            for d, ttl in ((self.apple_waits, 600), (self.apple_tickets, 60)):
+                for k in [k for k, v in d.items() if t - v["at"] > ttl]:
+                    del d[k]
+            for k in [k for k, at in self.apple_nonces.items() if t - at > 900]:
+                del self.apple_nonces[k]
+            self.registry.db.execute("DELETE FROM signups WHERE day<?", (time.strftime("%Y-%m-%d", time.gmtime(t - 2 * 86400)),))
+            known = {r["id"] for r in self.registry.db.execute("SELECT id FROM spaces")}
             expired_tids = [
                 tid for tid, tr in self.transfers.items()
                 if t - tr["created"] > TRANSFER_TTL_S or (tr["state"] in ("deleted", "failed") and t - tr["updated"] > 120)
@@ -526,6 +754,9 @@ class SpaceHub:
         try:
             for sp in os.scandir(spaces_dir):
                 if not sp.is_dir():
+                    continue
+                if sp.name not in known:  # a write that raced DELETE space
+                    shutil.rmtree(sp.path, ignore_errors=True)
                     continue
                 troot = os.path.join(sp.path, "transfers")
                 if os.path.isdir(troot):
@@ -551,8 +782,32 @@ class SpaceHub:
                                 os.remove(entry.path)
                         except OSError:
                             pass
+                # 水印 pictures the space's list no longer names (replaced, deleted, or sent and never listed).
+                froot = os.path.join(sp.path, "marks", "files")
+                if os.path.isdir(froot):
+                    doc = _read_json(os.path.join(sp.path, "marks", "marks.json"), {}) or {}
+                    used = set((doc.get("files") or {}).values())
+                    for k in (doc.get("kits") or {}).values():
+                        used.update((k.get("files") or {}).values() if isinstance(k, dict) else ())
+                    for entry in os.scandir(froot):
+                        try:
+                            if entry.name not in used and t - entry.stat().st_mtime > 3600:
+                                os.remove(entry.path)
+                        except OSError:
+                            pass
         except OSError:
             pass
+        measured = self._measure()
+        with self.lock:
+            self.stored = measured
+
+    def _measure(self):
+        """Each space's long-term storage on disk now (a write since adds itself, cleanup() measures again)."""
+        spaces_dir = os.path.join(self.data_dir, "spaces")
+        if not os.path.isdir(spaces_dir):
+            return {}
+        return {sp.name: sum(_tree_bytes(os.path.join(sp.path, d)) for d in LONG_TERM)
+                for sp in os.scandir(spaces_dir) if sp.is_dir()}
 
     # ---------------- HTTP Dispatch ----------------
 
@@ -573,6 +828,8 @@ class SpaceHub:
             return self._invite_claim(handler)
         if method == "POST" and len(parts) == 3 and parts[0] == "invites" and parts[2] == "result":
             return self._invite_result(handler, parts[1])
+        if parts[:2] == ["auth", "apple"]:
+            return self._apple(handler, relay_mod, method, parts[2:], query)
 
         # Authenticated routes
         with self.lock, self.registry.db:
@@ -580,6 +837,11 @@ class SpaceHub:
         if code != 200:
             handler.close_connection = True
             handler.reply(code, auth)
+            return True
+        # What the space moves counts to its month on the official relay (relay.py ACCOUNT_MONTH).
+        handler.account = auth["account"]
+        way = _moves(method, parts) or ("up" if handler.big_body() else None)
+        if way and handler.over(way):
             return True
 
         # Cross-publisher job relay within the same Space:
@@ -597,6 +859,17 @@ class SpaceHub:
             return self._invite_decide(handler, auth, parts[1], parts[2])
         if method == "DELETE" and len(parts) == 2 and parts[0] == "members":
             return self._revoke_member(handler, auth, parts[1])
+        if method == "POST" and parts == ["publishers"]:
+            return self._open_publisher(handler, auth, relay_mod)
+        if method == "DELETE" and len(parts) == 2 and parts[0] == "publishers":
+            return self._remove_publisher(handler, auth, parts[1])
+        if method == "POST" and len(parts) == 3 and parts[0] == "publishers" and parts[2] == "device":
+            return self._publisher_key(handler, auth, parts[1])
+        if method == "GET" and parts == ["usage"]:
+            handler.reply(200, self._quota(auth, relay_mod))
+            return True
+        if method == "DELETE" and parts == []:
+            return self._delete_space(handler, auth)
 
         if method == "POST" and parts == ["heartbeat"]:
             return self._heartbeat(handler, auth)
@@ -781,7 +1054,7 @@ class SpaceHub:
     def _invite_claim(self, handler):
         ip = handler.source_ip()
         with self.lock:
-            if self.registry.limited("claim", ip, 5):
+            if self.registry.limited("claim", ip, self.registry.claims_per_minute):
                 handler.close_connection = True
                 handler.reply(429, {"error": "rate limited"})
                 return True
@@ -795,10 +1068,14 @@ class SpaceHub:
         dname = _label(dev.get("name"), "新设备", 64)
         dkind = dev.get("kind") if dev.get("kind") in ("macmini", "macbook", "imac", "mac", "ipad", "iphone") else "iphone"
         with self.lock, self.registry.db:
+            if self.registry.missed_too_often(ip):
+                handler.reply(429, {"error": "rate limited"})
+                return True
             self._expire_invites_locked()
             db = self.registry.db
             r = db.execute("SELECT * FROM space_invites WHERE code_hash=? AND state='waiting'", (_digest(key),)).fetchone()
             if not r:
+                self.registry.missed(ip)
                 handler.reply(404, {"error": "bad code"})
                 return True
             check = "%04d" % secrets.randbelow(10000)
@@ -901,7 +1178,275 @@ class SpaceHub:
             if not n:
                 handler.reply(404, {"error": "not found"})
                 return True
+            db.execute("DELETE FROM devices WHERE space_member=?", (mid,))
             self._wake_member_locked(mid)
+        handler.reply(200, {"ok": True})
+        return True
+
+    # ---------------- Signing in with Apple, the space's 发布机, its month, deleting it ----------------
+
+    def _apple(self, handler, relay_mod, method, rest, query):
+        """POST auth/apple: the App on iPhone and iPad hands in the token Apple's own sign-in gave it.
+        GET auth/apple/start → Apple → POST auth/apple/callback → oneflow://auth?ticket=… → POST auth/apple/exchange:
+        the Mac (no Apple sign-in for an App from the website) signs in in a browser window; only the App that
+        started it holds the verifier that turns the ticket into a key."""
+        if not (APPLE_AUDIENCES or APPLE_SERVICES_ID):
+            handler.reply(404, {"error": "not found"})
+            return True
+        ip = handler.source_ip()
+        with self.lock:
+            limited = self.registry.limited("signin", ip, self.registry.claims_per_minute * 4)
+        if limited:
+            handler.close_connection = True
+            handler.reply(429, {"error": "rate limited"})
+            return True
+        t = time.time()
+        failed = {"error": "Apple 登录没通过，再试一次。", "code": "apple_failed"}
+        if method == "POST" and rest == []:
+            b = handler.json_body(16384) or {}
+            nonce = b.get("nonce")
+            if not isinstance(nonce, str) or not 16 <= len(nonce) <= 128:
+                handler.reply(400, {"error": "bad request"})
+                return True
+            with self.lock:
+                used = nonce in self.apple_nonces
+                self.apple_nonces[nonce] = t
+            sub = not used and apple_subject(b.get("idToken"), APPLE_AUDIENCES, hashlib.sha256(nonce.encode()).hexdigest())
+            if not sub:
+                handler.reply(401, failed)
+                return True
+            return self._sign_in(handler, sub, b, ip)
+        if method == "GET" and rest == ["start"]:
+            challenge = query.get("challenge", [""])[0]
+            if not APPLE_SERVICES_ID or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", challenge):
+                handler.reply(400, {"error": "bad request"})
+                return True
+            state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+            with self.lock:
+                full = len(self.apple_waits) >= 10000
+                if not full:
+                    self.apple_waits[state] = {"challenge": challenge, "nonce": nonce, "at": t}
+            if full:
+                handler.reply(503, {"error": "busy"})
+                return True
+            # No scope: Apple gives no name and no email, only the account's stable id.
+            return self._redirect(handler, APPLE_AUTHORIZE_URL + "?" + urllib.parse.urlencode({
+                "client_id": APPLE_SERVICES_ID, "redirect_uri": relay_mod.PUBLIC.rstrip("/") + "/api/space/auth/apple/callback",
+                "response_type": "code id_token", "response_mode": "form_post", "state": state, "nonce": nonce}))
+        if method == "POST" and rest == ["callback"]:
+            raw = handler.body(16384)
+            form = urllib.parse.parse_qs(raw.decode("utf-8", "replace")) if raw else {}
+            field = lambda k: (form.get(k) or [""])[0]
+            with self.lock:
+                wait = self.apple_waits.pop(field("state"), None)
+            sub = wait and t - wait["at"] < 600 and apple_subject(field("id_token"), {APPLE_SERVICES_ID}, wait["nonce"])
+            if not sub:
+                return self._redirect(handler, f"{APP_SCHEME}://auth?error={'cancelled' if field('error') else 'failed'}")
+            ticket = secrets.token_urlsafe(32)
+            with self.lock:
+                self.apple_tickets[ticket] = {"sub": sub, "challenge": wait["challenge"], "at": t}
+            return self._redirect(handler, f"{APP_SCHEME}://auth?ticket={ticket}")
+        if method == "POST" and rest == ["exchange"]:
+            b = handler.json_body(16384) or {}
+            ticket, verifier = b.get("ticket"), b.get("verifier")
+            with self.lock:
+                tk = self.apple_tickets.pop(ticket, None) if isinstance(ticket, str) else None
+            if not (tk and t - tk["at"] < 60 and isinstance(verifier, str) and hmac.compare_digest(
+                    base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode(), tk["challenge"])):
+                handler.reply(401, failed)
+                return True
+            return self._sign_in(handler, tk["sub"], b, ip)
+        handler.reply(404, {"error": "not found"})
+        return True
+
+    def _redirect(self, handler, url):
+        handler.send_response(302)
+        handler.send_header("Location", url)
+        handler.send_header("Content-Length", "0")
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        return True
+
+    def _sign_in(self, handler, sub, b, ip):
+        """This device joins the space of this Apple account (made now if it has none), as a member of its own."""
+        dev = b.get("device") if isinstance(b.get("device"), dict) else {}
+        name = _label(dev.get("name"), "设备", 64)
+        kind = dev.get("kind") if dev.get("kind") in KINDS else "iphone"
+        dev_key = _label(b.get("deviceKey"), "", 80) or None
+        subject = hmac.new(self.salt, sub.encode(), hashlib.sha256).hexdigest()
+        t = time.time()
+        g = time.gmtime(t)
+        day = time.strftime("%Y-%m-%d", g)
+        tomorrow = calendar.timegm((g.tm_year, g.tm_mon, g.tm_mday, 0, 0, 0)) + 86400
+        source = hmac.new(self.salt, ip.encode(), hashlib.sha256).hexdigest()[:16]
+        with self.lock, self.registry.db:
+            db = self.registry.db
+            row = db.execute("SELECT space FROM space_accounts WHERE provider='apple' AND subject=?", (subject,)).fetchone()
+            refused, created = None, not row
+            if row:
+                space_id = row["space"]
+                if self.space_state_locked(space_id)[1]:
+                    refused = 403, dict(self.DISABLED)
+            elif not SIGNUPS:
+                refused = 403, {"error": "官方服务器还没开放注册。", "code": "signup_closed"}
+            elif db.execute("SELECT COUNT(*) FROM space_accounts").fetchone()[0] >= SPACES_MAX:
+                refused = 503, {"error": "官方服务器的名额暂时满了，过几天再试；也可以先用同一 Wi-Fi 或 iCloud 同步。",
+                                "code": "signup_full"}
+            elif db.execute("SELECT COALESCE(SUM(n), 0) FROM signups WHERE day=?", (day,)).fetchone()[0] >= SIGNUPS_PER_DAY:
+                refused = 429, {"error": "今天来开户的人太多了，明天再试。", "code": "signup_day_limit", "resetAt": tomorrow}
+            elif (db.execute("SELECT n FROM signups WHERE day=? AND source=?", (day, source)).fetchone() or [0])[0] >= SIGNUPS_PER_SOURCE_DAY:
+                refused = 429, {"error": "这个网络今天新开的空间太多了，明天再试。", "code": "signup_source_limit", "resetAt": tomorrow}
+            else:
+                space_id = _new_id("s_")
+                db.execute("INSERT INTO spaces(id,name,created,lan_key) VALUES (?,?,?,?)",
+                           (space_id, "我的设备", t, secrets.token_hex(32)))
+                db.execute("INSERT INTO space_accounts VALUES ('apple',?,?,?)", (subject, space_id, t))
+                db.execute("""INSERT INTO signups VALUES (?,?,1)
+                              ON CONFLICT(day, source) DO UPDATE SET n=n+1""", (day, source))
+            if not refused:
+                token = "pfs_" + secrets.token_urlsafe(32)
+                m = dev_key and db.execute("SELECT id FROM space_members WHERE space=? AND device_key=? AND revoked=0",
+                                           (space_id, dev_key)).fetchone()
+                if m:  # the same device again (the App put back): its old key stops here
+                    mid = m["id"]
+                    db.execute("UPDATE space_members SET name=?, kind=?, token_hash=?, last_seen=?, offline_at=NULL WHERE id=?",
+                               (name, kind, _digest(token), t, mid))
+                elif db.execute("SELECT COUNT(*) FROM space_members WHERE space=? AND revoked=0",
+                                (space_id,)).fetchone()[0] >= MEMBERS_PER_SPACE:
+                    refused = 409, {"error": f"这个空间里的设备已满 {MEMBERS_PER_SPACE} 台，先在别的设备上移除几台。",
+                                    "code": "space_members_full"}
+                else:
+                    mid = _new_id("m_")
+                    db.execute("""INSERT INTO space_members(id,space,name,kind,token_hash,device_key,shares_projects,
+                                  last_seen,created,revoked) VALUES (?,?,?,?,?,?,1,?,?,0)""",
+                               (mid, space_id, name, kind, _digest(token), dev_key, t, t))
+            if not refused:
+                sp = db.execute("SELECT id,name,lan_key FROM spaces WHERE id=?", (space_id,)).fetchone()
+                member = self._member_dict_locked(db.execute("SELECT * FROM space_members WHERE id=?", (mid,)).fetchone(), t)
+        if refused:
+            handler.reply(*refused)
+            return True
+        os.makedirs(self.space_root(space_id), exist_ok=True)
+        handler.reply(200, {"space": {"id": sp["id"], "name": sp["name"]}, "member": member, "token": token,
+                            "lanKey": sp["lan_key"], "created": created})
+        return True
+
+    def _open_publisher(self, handler, auth, relay_mod):
+        """This device becomes a 发布机 of its space (POST publishers). Asked again, the same 发布机 gets a new key."""
+        if auth["role"] != "member":
+            handler.reply(403, {"error": "forbidden"})
+            return True
+        b = handler.json_body(4096) if handler.headers.get("Content-Length", "0") != "0" else {}
+        if b is None:
+            handler.reply(400, {"error": "bad request"})
+            return True
+        name = _label(b.get("name"), "发布机", 40)
+        token = "pfw_" + secrets.token_urlsafe(32)
+        reg, space_id = self.registry, auth["space"]
+        with self.lock, reg.db:
+            db = reg.db
+            pub = db.execute("SELECT publisher_id FROM space_members WHERE id=?", (auth["member"],)).fetchone()[0]
+            refused = None
+            if (pub and pub != reg.owner and self.space_for_publisher_locked(pub) == space_id
+                    and db.execute("SELECT 1 FROM publishers WHERE id=?", (pub,)).fetchone()):
+                db.execute("UPDATE publishers SET name=?, worker_hash=? WHERE id=?", (name, _digest(token), pub))
+            elif db.execute("SELECT COUNT(*) FROM publisher_spaces WHERE space=?", (space_id,)).fetchone()[0] >= PUBLISHERS_PER_SPACE:
+                refused = 409, {"error": f"这个空间的发布机已满 {PUBLISHERS_PER_SPACE} 台，先在别的设备上移除一台。",
+                                "code": "space_publishers_full"}
+            else:
+                pub = reg.publisher_new(name, _digest(token))["id"]
+                self.register_publisher_locked(pub, space_id)
+                db.execute("UPDATE space_members SET publisher_id=? WHERE id=?", (pub, auth["member"]))
+        if refused:
+            handler.reply(*refused)
+            return True
+        relay_mod.prepare_root(reg.root(pub))
+        handler.reply(200, {"publisher": {"id": pub, "name": name}, "token": token})
+        return True
+
+    def _remove_publisher(self, handler, auth, pub):
+        """A 发布机 of this space stops being one: its key, the phones paired with it and the 交稿钥匙 for it stop
+        working; the posts it had not sent go with its folder."""
+        reg = self.registry
+        with self.lock, reg.db:
+            mine = pub != reg.owner and self.space_for_publisher_locked(pub) == auth["space"]
+            if mine:
+                self._forget_publishers_locked([pub])
+        if not mine:
+            handler.reply(404, {"error": "not found"})
+            return True
+        shutil.rmtree(reg.root(pub), ignore_errors=True)
+        handler.reply(200, {"ok": True})
+        return True
+
+    def _publisher_key(self, handler, auth, pub):
+        """A 交稿钥匙 for a 发布机 of this space, for this member (no pairing: they are the same person's devices).
+        Asked again, the old one stops working."""
+        if auth["role"] != "member":
+            handler.reply(403, {"error": "forbidden"})
+            return True
+        reg = self.registry
+        with self.lock, reg.db:
+            db = reg.db
+            found = (self.space_for_publisher_locked(pub) == auth["space"]
+                     and db.execute("SELECT 1 FROM publishers WHERE id=?", (pub,)).fetchone())
+            if found:
+                mid = auth["member"]
+                name = db.execute("SELECT name FROM space_members WHERE id=?", (mid,)).fetchone()[0]
+                db.execute("DELETE FROM devices WHERE publisher=? AND space_member=?", (pub, mid))
+                d = reg.device_new(pub, "space", name, "")
+                db.execute("UPDATE devices SET space_member=? WHERE id=?", (mid, d["device"]["id"]))
+                out = dict(d, publisher=reg.publisher(pub))
+        if not found:
+            handler.reply(404, {"error": "not found"})
+            return True
+        handler.reply(200, out)
+        return True
+
+    def _quota(self, auth, relay_mod):
+        """This month's use against the line, and the long-term storage (GET usage; also in GET devices)."""
+        used, limit = relay_mod.USAGE.of(auth["account"]), relay_mod.ACCOUNT_MONTH or None
+        g = time.gmtime()
+        m = relay_mod.read_json(relay_mod.TRAFFIC_FILE, {}) or {} if relay_mod.TRAFFIC_FILE else {}
+        machine = (m.get("month") == relay_mod.this_month() and bool(m.get("allowance"))
+                   and m.get("used", 0) >= relay_mod.MACHINE_UPLOADS * m["allowance"])
+        own = auth["space"] == self.default_space
+        return {"month": relay_mod.this_month(), "used": used, "limit": limit,
+                "resets": calendar.timegm((g.tm_year + g.tm_mon // 12, g.tm_mon % 12 + 1, 1, 0, 0, 0)),
+                "stored": self.stored.get(auth["space"], 0), "storeLimit": None if own else (STORE_LIMIT or None),
+                "paused": bool(limit and used >= limit) or machine}
+
+    def _delete_space(self, handler, auth):
+        """Everything of this space goes: its devices' keys, invitations, projects, 发布机 (and their posts), files.
+        What it moved this month stays counted to its Apple account."""
+        if auth["role"] != "member":
+            handler.reply(403, {"error": "forbidden"})
+            return True
+        space_id, reg = auth["space"], self.registry
+        if space_id == self.default_space:
+            handler.reply(403, {"error": "这台服务器主人的空间不能这样删。"})
+            return True
+        with self.lock, reg.db:
+            db = reg.db
+            pubs = [r[0] for r in db.execute("SELECT publisher FROM publisher_spaces WHERE space=?", (space_id,))
+                    if r[0] != reg.owner]
+            self._forget_publishers_locked(pubs)
+            mids = [r[0] for r in db.execute("SELECT id FROM space_members WHERE space=?", (space_id,))]
+            db.execute("DELETE FROM space_invite_delivery WHERE id IN (SELECT id FROM space_invites WHERE space=?)", (space_id,))
+            for table in ("space_invites", "space_projects", "space_members", "space_accounts"):
+                db.execute(f"DELETE FROM {table} WHERE space=?", (space_id,))
+            db.execute("DELETE FROM spaces WHERE id=?", (space_id,))
+            for tid in [tid for tid, tr in self.transfers.items() if tr["space"] == space_id]:
+                del self.transfers[tid]
+            self.pull_by_id = {k: r for k, r in self.pull_by_id.items() if r["space"] != space_id}
+            for mid in mids:
+                self.pull_queues.pop(mid, None)
+                self.member_heartbeat_s.pop(mid, None)
+                self._wake_member_locked(mid)
+            self.stored.pop(space_id, None)
+        shutil.rmtree(self.space_root(space_id), ignore_errors=True)
+        for p in pubs:
+            shutil.rmtree(reg.root(p), ignore_errors=True)
         handler.reply(200, {"ok": True})
         return True
 
@@ -992,9 +1537,8 @@ class SpaceHub:
                 for r in db.execute("SELECT * FROM space_members WHERE space=? AND revoked=0 ORDER BY created", (space_id,))
             ]
             pubs = []
-            for p in db.execute("SELECT id, name FROM publishers ORDER BY created"):
-                if self.space_for_publisher_locked(p["id"]) != space_id:
-                    continue
+            for p in db.execute("""SELECT p.id, p.name FROM publishers p JOIN publisher_spaces s ON s.publisher=p.id
+                                   WHERE s.space=? ORDER BY p.created""", (space_id,)):
                 root = self.registry.root(p["id"])
                 w = _read_json(os.path.join(root, "worker.json"), {}) or {}
                 seen = w.get("seen")
@@ -1007,7 +1551,8 @@ class SpaceHub:
                     "platforms": list(w.get("platforms", relay_mod.LEGACY_MAC_PLATFORMS)),
                 })
             lan_key = self._ensure_space_lan_key_locked(space_id)
-        handler.reply(200, {"space": space_id, "self": auth["member"], "lanKey": lan_key, "devices": members, "publishers": pubs})
+        handler.reply(200, {"space": space_id, "self": auth["member"], "lanKey": lan_key, "devices": members, "publishers": pubs,
+                            "quota": self._quota(auth, relay_mod)})
         return True
 
     # ---------------- Projects & Packed Thumbnails ----------------
@@ -1021,12 +1566,16 @@ class SpaceHub:
             handler.reply(400, {"error": "bad body"})
             return True
         if handler.headers.get("Content-Encoding", "").lower() == "gzip":
+            # Unpacked a block at a time and stopped past the limit: a few MB can unpack to gigabytes.
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
             try:
-                raw_json = gzip.decompress(raw)
-            except OSError:
+                raw_json = d.decompress(raw, MAX_CATALOG_BYTES + 1)
+                if len(raw_json) <= MAX_CATALOG_BYTES and not d.eof:
+                    raw_json += d.flush(MAX_CATALOG_BYTES + 1 - len(raw_json))
+            except zlib.error:
                 handler.reply(400, {"error": "bad gzip"})
                 return True
-            if len(raw_json) > MAX_CATALOG_BYTES:
+            if len(raw_json) > MAX_CATALOG_BYTES or d.unconsumed_tail:
                 handler.reply(413, {"error": "too large"})
                 return True
             gz_bytes = raw
@@ -1066,19 +1615,14 @@ class SpaceHub:
             if existing and existing["origin_member"] != mid:
                 handler.reply(403, {"error": "not project origin"})
                 return True
-            pdir = self.project_dir(space_id, pid)
-            os.makedirs(pdir, exist_ok=True)
-            cat_path = os.path.join(pdir, "catalog.json.gz")
-            tmp = f"{cat_path}.{secrets.token_hex(4)}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(gz_bytes)
-            os.replace(tmp, cat_path)
+            if not self._write_long_term_locked(handler, space_id, os.path.join(self.project_dir(space_id, pid), "catalog.json.gz"), gz_bytes):
+                return True
             bundles = existing["thumb_bundles"] if existing else 0
             db.execute(
                 """INSERT INTO space_projects(id,space,origin_member,name,revision,item_count,video_count,
                    collection_count,draft_count,cover_item,thumb_bundles,volumes,updated,deleted)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)
-                   ON CONFLICT(id) DO UPDATE SET name=excluded.name, revision=excluded.revision,
+                   ON CONFLICT(space, id) DO UPDATE SET name=excluded.name, revision=excluded.revision,
                    item_count=excluded.item_count, video_count=excluded.video_count,
                    collection_count=excluded.collection_count, draft_count=excluded.draft_count,
                    cover_item=excluded.cover_item, volumes=excluded.volumes, updated=excluded.updated, deleted=0""",
@@ -1226,12 +1770,8 @@ class SpaceHub:
                 handler.reply(403, {"error": "not project origin"})
                 return True
             tdir = os.path.join(self.project_dir(space_id, pid), "thumbs")
-            os.makedirs(tdir, exist_ok=True)
-            bpath = os.path.join(tdir, f"b_{bidx}.pfpack")
-            tmp = f"{bpath}.{secrets.token_hex(4)}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(blob)
-            os.replace(tmp, bpath)
+            if not self._write_long_term_locked(handler, space_id, os.path.join(tdir, f"b_{bidx}.pfpack"), blob):
+                return True
             idx_path = os.path.join(tdir, "index.json")
             full_idx = _read_json(idx_path, {}) or {}
             # Remove stale entries belonging to this bundle index before updating.
@@ -1355,6 +1895,10 @@ class SpaceHub:
             w = self.pull_waits.get(mid)
             if w is None:
                 w = self.pull_waits[mid] = {"cond": threading.Condition(self.lock), "n": 0}
+            if w["n"] >= PULLS_PER_MEMBER:
+                handler.close_connection = True
+                handler.reply(429, {"error": "too many waits"})
+                return True
             w["n"] += 1
             try:
                 items = w["cond"].wait_for(pop_ready, wait_s)
@@ -1591,10 +2135,13 @@ class SpaceHub:
         # DELETE /api/space/transfers/<tid>  (client acks download -> immediate server delete!)
         if method == "DELETE" and len(tail) == 1:
             with self.cond:
-                tr = self.transfers.pop(tid, None)
-                if tr and tr["space"] == space_id:
-                    tr["state"] = "deleted"
-                    self.cond.notify_all()
+                tr = self.transfers.get(tid)
+                if not tr or tr["space"] != space_id:
+                    handler.reply(404, {"error": "no such transfer"})
+                    return True
+                del self.transfers[tid]
+                tr["state"] = "deleted"
+                self.cond.notify_all()
             self._delete_transfer_files(space_id, tid)
             handler.reply(200, {"ok": True})
             return True
@@ -1664,6 +2211,11 @@ class SpaceHub:
                 handler.close_connection = True
                 handler.reply(404, {"error": "no such transfer"})
                 return True
+        refused = self._temp_room(n)
+        if refused:
+            handler.close_connection = True
+            handler.reply(*refused)
+            return True
         tdir = self.transfer_dir(space_id, tid)
         os.makedirs(tdir, exist_ok=True)
         fpath = os.path.join(tdir, "payload.bin")
@@ -1728,6 +2280,11 @@ class SpaceHub:
                 handler.close_connection = True
                 handler.reply(404, {"error": "no such transfer"})
                 return True
+        refused = self._temp_room(n)
+        if refused:
+            handler.close_connection = True
+            handler.reply(*refused)
+            return True
         pdir = os.path.join(self.transfer_dir(space_id, tid), "parts")
         os.makedirs(pdir, exist_ok=True)
         dest = os.path.join(pdir, str(part_idx))
@@ -1907,13 +2464,9 @@ class SpaceHub:
         with self.lock:
             doc = self._read_marks_doc_locked(space_id)
             merged, changed = merge_marks(doc, b)
-            if changed or not doc:
-                path = self.marks_doc_path(space_id)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-                with open(tmp, "wb") as f:
-                    f.write(json.dumps(merged, ensure_ascii=False).encode())
-                os.replace(tmp, path)
+            if (changed or not doc) and not self._write_long_term_locked(
+                    handler, space_id, self.marks_doc_path(space_id), json.dumps(merged, ensure_ascii=False).encode()):
+                return True
         handler.reply(200, merged)
         return True
 
@@ -1940,11 +2493,9 @@ class SpaceHub:
             if hashlib.sha256(raw).hexdigest() != sha:
                 handler.reply(400, {"error": "sha256 mismatch"})
                 return True
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(raw)
-            os.replace(tmp, path)
+            with self.lock:
+                if not self._write_long_term_locked(handler, auth["space"], path, raw):
+                    return True
             handler.reply(200, {"ok": True, "bytes": len(raw)})
             return True
         handler.reply(405, {"error": "method not allowed"})
@@ -1974,6 +2525,11 @@ class SpaceHub:
             handler.reply(200, {"ok": True})
             return True
         if method == "PUT":
+            refused = self._temp_room(int(handler.headers.get("Content-Length") or 0) if (handler.headers.get("Content-Length") or "").isdigit() else 0)
+            if refused:
+                handler.close_connection = True
+                handler.reply(*refused)
+                return True
             raw = handler.body(MAX_ASSET_BYTES)
             if raw is None:
                 handler.reply(400, {"error": "bad asset size"})
@@ -2032,7 +2588,13 @@ class SpaceHub:
                 "created": now_ts,
                 "updated": now_ts,
             }
+            data = json.dumps(cmd, ensure_ascii=False).encode()
+            refused = self._store_room(space_id, len(data))
+            if refused:
+                handler.reply(*refused)
+                return True
             _write_json(self.command_path(space_id, cid), cmd)
+            self.stored[space_id] = self.stored.get(space_id, 0) + len(data)
             self._enqueue_pull_locked(
                 space_id,
                 origin_id,

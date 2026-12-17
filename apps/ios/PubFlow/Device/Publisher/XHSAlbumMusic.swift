@@ -4,7 +4,6 @@ import UIKit
 @MainActor
 struct XHSAlbumMusic {
     let s: ScriptSession
-    let dry: Bool
 
     /// The editor's song button, read off the picture when the tree leaves it out.
     static let addMusic = ["Add Music", "添加音乐", "选择音乐"]
@@ -191,12 +190,14 @@ struct XHSAlbumMusic {
         }
         try await confirmOwnSong()
         await keep("打开Slides-音乐图集")
-        if dry {
+        #if PUBFLOW_TESTING
+        if s.dryRun {
             try s.say("音乐图集在播")
             try await Task.sleep(for: .seconds(10))
             try await s.look("音乐图集在播")
             await keep("音乐图集在播")
         }
+        #endif
     }
 
     private func confirmOwnSong() async throws {
@@ -213,6 +214,6 @@ struct XHSAlbumMusic {
     }
 
     private func keep(_ step: String) async {
-        await XHSLiveScript(s: s).keep(step, dry: dry)
+        await XHSLiveScript(s: s).keep(step)
     }
 }

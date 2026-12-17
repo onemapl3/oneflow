@@ -145,13 +145,13 @@ struct ProjectView: View {
 
     /// The Mac's 导出到文件夹…: the folder first, then edited photos as JPEGs with their edits, the rest as their originals.
     private func export(_ ids: [String]) {
-        // Another device's project: its originals are not here, 下载原片 instead.
-        if store.project(pid)?.isRemote == true {
-            toaster.show("这是别台设备的项目，请用「下载原片」")
-            return
-        }
         guard !ids.isEmpty else {
             toaster.show("请先选择要导出的照片")
+            return
+        }
+        if store.project(pid)?.isRemote == true {
+            exportIDs = ids
+            choosingDownloadFolder = true
             return
         }
         exportIDs = ids
@@ -858,8 +858,10 @@ struct ProjectView: View {
 
     private func downloadOriginals(folder: URL?) {
         guard let p = store.project(pid) else { return }
-        let items = selected.compactMap { p.item($0) }
+        let ids = folder != nil && !exportIDs.isEmpty ? exportIDs : selected
+        let items = ids.compactMap { p.item($0) }
         guard !items.isEmpty, !downloading else { return }
+        exportIDs = []
         downloading = true
         Task {
             let out = await space.downloadOriginals(items, in: p, library: library, folder: folder)
@@ -875,7 +877,7 @@ struct ProjectView: View {
         saving = true
         if folder != nil { toaster.show("正在导出 \(items.count) 张…") }
         Task {
-            let out = await AlbumSaver.save(items, styles: nil, store: store, library: library, folder: folder)
+            let out = await AlbumSaver.save(items, styles: nil, store: store, library: library, folder: folder, project: p)
             saving = false
             toaster.show(folder.map { AlbumSaver.message(out, folder: $0) } ?? AlbumSaver.message(out))
         }

@@ -6,8 +6,7 @@ import UIKit
 struct MomentsScript {
     let s: ScriptSession
 
-    func run(job: PublisherJob, count: Int, privately: Bool, saved: [String] = [], live: [Bool] = [], place: String = "",
-             posting: Bool = false) async throws -> PostOutcome {
+    func run(job: PublisherJob, count: Int, privately: Bool, saved: [String] = [], live: [Bool] = [], place: String = "") async throws -> PostOutcome {
         var text = Self.text(job.manifest)
         if !text.isEmpty { UIPasteboard.general.string = text }
         // A page an earlier run of this post left holds the text with its 📍 line or without.
@@ -22,7 +21,7 @@ struct MomentsScript {
             failure.preserveScreen = true
             throw failure
         }
-        try await pickPhotos(count: count, saved: saved, live: live, shoot: !posting)
+        try await pickPhotos(count: count, saved: saved, live: live, shoot: !s.mayPost)
         if !place.isEmpty {
             try s.say("正在添加所在位置「\(place)」")
             if try await tagLocation(place) {
@@ -45,20 +44,22 @@ struct MomentsScript {
         }
         try s.say("正在核对发表按钮")
         let button = try findPostElement()
-        if posting {
-            try s.say("正在点「\(button.label)」")
-            let tapped = Date()
-            try await s.post(button, "点「\(button.label)」")
-            try await confirmPosted(text: text, since: tapped)
-            return .posted(button.label)
+        #if PUBFLOW_TESTING
+        if !s.mayPost {
+            s.record.write("ready", "已核对「\(button.label)」，准备取消")
+            if let picture = await s.shot("发表前留图（给查试运行的人看）") {
+                try? picture.write(to: s.record.folder.appendingPathComponent("发表前.png"), options: .atomic)
+            }
+            try s.say("已填好，正在退出")
+            try await leave()
+            return .stoppedBefore(button.label)
         }
-        s.record.write("ready", "已核对「\(button.label)」，准备取消")
-        if let picture = await s.shot("发表前留图（给查试运行的人看）") {
-            try? picture.write(to: s.record.folder.appendingPathComponent("发表前.png"), options: .atomic)
-        }
-        try s.say("已填好，正在退出")
-        try await leave()
-        return .stoppedBefore(button.label)
+        #endif
+        try s.say("正在点「\(button.label)」")
+        let tapped = Date()
+        try await s.post(button, "点「\(button.label)」")
+        try await confirmPosted(text: text, since: tapped)
+        return .posted(button.label)
     }
 
     /// How long, after the Post button, OneFlow stays in WeChat for the post to show as sent.
@@ -630,9 +631,11 @@ struct MomentsScript {
     private func keepLive(_ k: Int, shoot: Bool = false) async throws {
         let n = k + 1
         try await turnLiveOn(n)
+        #if PUBFLOW_TESTING
         if shoot, let picture = await s.shot("试运行留图：第 \(n) 张的实况预览") {
             try? picture.write(to: s.record.folder.appendingPathComponent("实况-\(n).png"), options: .atomic)
         }
+        #endif
     }
 
     private func turnLiveOn(_ n: Int) async throws {

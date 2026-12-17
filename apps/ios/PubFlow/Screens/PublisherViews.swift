@@ -13,7 +13,7 @@ extension Machine {
 
     /// `trouble`: platforms used there and logged out now ("抖音未登录", `Spot.trouble`), said after 在线.
     static func line(_ r: Reading, publisher: String? = nil, trouble: String? = nil) -> Line {
-        let way = r.way.map { " · " + ($0 == .lan ? $0.short : ($0 == .server ? "经自建服务器" : "经 " + $0.short)) } ?? ""
+        let way = r.way.map { " · " + ($0 == .lan ? $0.short : ($0 == .server ? $0.label : "经 " + $0.short)) } ?? ""
         switch r.status {
         case .unpaired: return Line(text: "未配对", color: .secondary)
         case .connecting: return Line(text: "连接中", color: .secondary)
@@ -34,10 +34,7 @@ extension Machine {
         let mine = MyJobs.ids(for: publisher)
         guard !mine.isEmpty, let d = w?.doing, d.step == "fetch" || d.step == "run" else { return nil }
         guard let job = d.job, mine.contains(job) else { return "排队中" }
-        switch d.step {
-        case "fetch": return "正在接收稿件" + (d.percent.map { " \($0)%" } ?? "")
-        default: return d.dry == true ? "试运行，只填写、不发布" : "正在发布"
-        }
+        return StatusSync.stage(d)
     }
 
     /// What was heard of the one leading, as `read` hands it.
@@ -238,17 +235,17 @@ extension Machine {
         return f.string(from: d)
     }
 
-    /// Where to log in on the Mac, per platform.
+    /// What browser or app the person uses for this platform's login.
     static func howToLogIn(_ k: String, on mac: String) -> String {
         switch k {
-        case "xhs": return "在\(mac)的 ego lite 浏览器里打开小红书创作服务平台，扫码登录"
-        case "dy": return "在\(mac)的 ego lite 浏览器里打开抖音创作者中心，扫码登录"
-        case "sph": return "在\(mac)的 ego lite 浏览器里打开视频号助手，用微信扫码登录"
-        case "bili": return "在\(mac)的 ego lite 浏览器里打开哔哩哔哩创作中心，扫码登录"
-        case "x": return "在\(mac)的 ego lite 浏览器里打开 x.com 登录"
-        case "wx": return "在\(mac)的 ego lite 浏览器里打开公众平台（mp.weixin.qq.com），用微信扫码登录"
-        case "mo": return "在\(mac)上打开电脑版微信，用手机微信扫码登录"
-        default: return "在\(mac)上登录"
+        case "xhs": return "请用小红书 App 扫描 OneFlow 显示的二维码登录。"
+        case "dy": return "请用抖音 App 扫描 OneFlow 显示的二维码登录。"
+        case "sph": return "请用视频号管理员的微信扫描 OneFlow 显示的二维码，在手机上确认登录。"
+        case "bili": return "请用哔哩哔哩 App 扫描 OneFlow 显示的二维码登录。"
+        case "x": return "请在「\(mac)」上由 OneFlow 打开的 Chrome 窗口中登录 X。"
+        case "wx": return "请用公众号管理员的微信扫描 OneFlow 显示的二维码，在手机上确认登录。"
+        case "mo": return "打开「\(mac)」上的电脑版微信，用手机微信扫码登录。"
+        default: return "在「\(mac)」上登录"
         }
     }
 

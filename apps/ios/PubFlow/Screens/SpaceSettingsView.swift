@@ -86,7 +86,13 @@ struct SpaceSettingsView: View {
             #endif
 
             Section {
-                if !space.isEnrolled {
+                if !space.isEnrolled, OfficialRelay.offered, cloud.effective != .server {
+                    // Not in a space, and no server of the person's own: signing in with Apple is the way in.
+                    AppleSignInButton()
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("space-not-enrolled")
+                } else if !space.isEnrolled {
                     Text("还没连上自建服务器").foregroundStyle(.secondary)
                         .accessibilityIdentifier("space-not-enrolled")
                 }
@@ -109,7 +115,12 @@ struct SpaceSettingsView: View {
             } header: {
                 Text("设备")
             } footer: {
-                if cloud.effective == .icloud {
+                if space.officialIdentity != nil || (!space.isEnrolled && OfficialRelay.offered && cloud.effective != .server) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !space.isEnrolled { OfficialFailure() }
+                        Text("同一 Apple 账户登录 OneFlow 官方服务器的设备会自动出现在这里。")
+                    }
+                } else if cloud.effective == .icloud {
                     Text("跨设备项目需要自建服务器，不走 iCloud。")
                 }
             }

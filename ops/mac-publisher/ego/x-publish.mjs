@@ -1,4 +1,5 @@
 const D = __DATA__;
+__PLAIN_TOPICS__
 __NATIVE_SCHEDULE__
 const out = (v) => console.log(JSON.stringify(v));
 const SPACE = D.accountSpace ?? D.space ?? "pubflow 发布";
@@ -9,15 +10,6 @@ const MAX_IMAGES = 20;
 // whether the account is one is not told here).
 const LIMIT = 280;
 const weight = (s) => [...s].reduce((n, c) => n + (c.codePointAt(0) > 0x10ff ? 2 : 1), 0);
-const clip = (s, max) => {
-  let n = 0, r = "";
-  for (const c of s) {
-    const w = c.codePointAt(0) > 0x10ff ? 2 : 1;
-    if (n + w > max) break;
-    n += w; r += c;
-  }
-  return r;
-};
 
 const handed = (await listTaskSpaces()).find((s) => s.name === SPACE && s.ownership === "agentDelegatedToUser");
 if (handed && D.dry === true && D.space != null) {
@@ -98,15 +90,9 @@ const COUNT = () => {
   const rm = att.querySelectorAll("[aria-label='移除媒体'], [aria-label='Remove media']").length;
   return rm || att.querySelectorAll("img").length;
 };
-const full = [D.title, D.body].map((s) => String(s || "").trim()).filter(Boolean).join("\n\n");
-const tags = (D.tags || []).map((t) => String(t).replace(/^#+/, "").replace(/\s+/g, "")).filter(Boolean).slice(0, 5);
-let text = full;
-if (tags.length) text += `${text ? "\n\n" : ""}${tags.map((t) => "#" + t).join(" ")}`;
-let note = "";
-if (weight(text) > LIMIT) {
-  text = clip(text, LIMIT - 1) + "…";
-  note = "，文字超过 X 的 280 字上限，已截短";
-}
+const body = [D.title, D.body].map((s) => String(s || "").trim()).filter(Boolean).join("\n\n");
+if (weight(body) > LIMIT) await end({ state: "failed", message: "X 标题和正文超过 280 字，没发" });
+const { text, names, added } = plainTopics(body, D.tags || [], "\n\n", value => weight(value) <= LIMIT);
 if (!images.length && !text) {
   out({ state: "failed", message: "这条稿没有图也没有文字，没发" });
   process.exit(0);
@@ -143,10 +129,12 @@ if (text) {
 }
 const typed = await page.evaluate(() => document.querySelector("[data-testid=tweetTextarea_0]")?.innerText ?? null).catch(() => null);
 const squash = (s) => String(s || "").replace(/[\s​-‍﻿]/g, "");
-if (text && (typed === null || squash(typed) !== squash(text))) {
+const topicNote = plainTopicNote(body, typed ?? (text ? null : ""), names, added, squash);
+if (topicNote === null || (!images.length && !squash(typed))) {
   await page.screenshot({ path: D.shot }).catch(() => {});
   await end({ state: "failed", message: "X 的文字没填全（和要发的不一样），没发" });
 }
+const note = topicNote;
 const attached = await page.evaluate(COUNT).catch(() => 0);
 if (attached !== images.length) {
   await page.screenshot({ path: D.shot }).catch(() => {});
@@ -179,7 +167,7 @@ if (btn.n !== 1 || btn.disabled) {
   await end({ state: "failed", message: btn.disabled ? "发帖按钮是灰的，没点" : "发帖按钮找不到，没点；去 Mac 上看一眼再重发" });
 }
 await confirmTime();
-console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), body: text }));
+console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), body: typed || "", topicNote }));
 await page.click(BUTTON, { label: "publish post" });
 let ok = false, why = "";
 for (let i = 0; i < 90 && !ok; i++) {

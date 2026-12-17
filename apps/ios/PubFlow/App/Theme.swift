@@ -26,6 +26,14 @@ enum PF {
 extension View {
     func tabTitle() -> some View { toolbarTitleDisplayMode(.inlineLarge) }
 
+    @ViewBuilder func macListMargins(largeTitle: Bool, actions: Bool) -> some View {
+        #if targetEnvironment(macCatalyst)
+        modifier(ListBarMargins(largeTitle: largeTitle, actions: actions))
+        #else
+        self
+        #endif
+    }
+
     /// On the Mac, a preview of what is read on a phone (a 公众号 article, a note) is a phone's width, not the window's.
     @ViewBuilder func macPhoneWidth() -> some View {
         if Dev.isMac { frame(maxWidth: PF.macPhone) } else { self }
@@ -46,9 +54,36 @@ extension View {
         self
         #endif
     }
+
+    /// On the Mac a sheet to pick from many (选图) is most of the window, not the system's small form sheet, which showed
+    /// two rows of photos at a time on a window three times as wide.
+    @ViewBuilder func macSheetLarge() -> some View {
+        #if targetEnvironment(macCatalyst)
+        presentationSizing(SheetLarge())
+        #else
+        self
+        #endif
+    }
 }
 
 #if targetEnvironment(macCatalyst)
+private struct ListBarMargins: ViewModifier {
+    let largeTitle: Bool
+    let actions: Bool
+    @State private var leading: CGFloat?
+    @State private var trailing: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .contentMargins(.leading, leading, for: .scrollContent)
+            .contentMargins(.trailing, trailing, for: .scrollContent)
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets in
+                if largeTitle, #unavailable(macCatalyst 27) { leading = insets.leading + 10 }
+                if actions { trailing = insets.trailing + 14 }
+            }
+    }
+}
+
 /// The list's height, measured, set as the sheet's own controller's `preferredContentSize`.
 private struct SheetFit: ViewModifier {
     @State private var height: CGFloat = 0
@@ -79,6 +114,21 @@ private struct SheetHeight: UIViewControllerRepresentable {
             let size = CGSize(width: sheet.view.bounds.width, height: min(height, most))
             if sheet.preferredContentSize != size { sheet.preferredContentSize = size }
         }
+    }
+}
+
+/// Most of the window under it: up to 1100 wide, 80 short of its height. On the Mac a sheet is a window of its own, sized
+/// as it opens from its `presentationSizing` (a `preferredContentSize` set later was put back to the form's at once).
+private struct SheetLarge: PresentationSizing {
+    func proposedSize(for root: PresentationSizingRoot, context: PresentationSizingContext) -> ProposedViewSize {
+        // The window it opens over: the scene's largest, the sheet's own being smaller.
+        let under = MainActor.assumeIsolated {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }?.windows
+                .map(\.bounds.size).max { $0.width * $0.height < $1.width * $1.height }
+        }
+        guard let under else { return FormPresentationSizing.form.proposedSize(for: root, context: context) }
+        return ProposedViewSize(width: min(under.width - 160, 1100), height: under.height - 80)
     }
 }
 #endif
@@ -324,7 +374,8 @@ extension View {
 // MARK: - publishing states, shared by several screens
 
 func stateText(_ result: PubPlatform) -> String {
-    result.dryRunDone ? "试运行完成" : result.takenBack ? "已撤回" : stateText(result.state)
+    if result.dryRunDone { return Build.testing ? "试运行完成" : "未发布" }
+    return result.takenBack ? "已撤回" : stateText(result.state)
 }
 
 func stateText(_ s: PubState) -> String {
@@ -359,7 +410,9 @@ func timeText(_ r: PubRecord) -> String {
 func collectionStatus(_ c: PCollection, posts: [Post]) -> String {
     let n = "\(c.ids.count) 张"
     if posts.contains(where: \.isActive) { return n + " · 发布中" }
-    let sent = posts.filter { $0.state?.published == true }.map(\.platform.label)
+    // Each platform once: a collection with several 发布稿 on 小红书 read 「已发布小红书、抖音、小红书、朋友圈、小红书…」.
+    var sent: [String] = []
+    for p in posts where p.state?.published == true && !sent.contains(p.platform.label) { sent.append(p.platform.label) }
     if !sent.isEmpty { return n + " · 已发布" + sent.joined(separator: "、") }
     // How many posts it has is on the 发布稿 row under the title.
     return n

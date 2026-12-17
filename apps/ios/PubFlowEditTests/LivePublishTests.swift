@@ -24,7 +24,7 @@ final class LivePublishTests: XCTestCase {
         json.removeValue(forKey: "live")
         let old = try JSONDecoder().decode(Post.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertNil(old.live)
-        XCTAssertTrue(old.keepsLive, "保留实况照片 is on unless turned off (12-08 18:46)")
+        XCTAssertTrue(old.keepsLive, "保留实况照片 is on unless turned off")
         post.live = true
         XCTAssertEqual(try JSONDecoder().decode(Post.self, from: JSONEncoder().encode(post)).live, true)
     }

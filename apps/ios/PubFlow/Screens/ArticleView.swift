@@ -14,6 +14,7 @@ struct ArticleView: View {
     enum Mode: Hashable { case edit, preview }
     @State private var mode: Mode = .edit
     @State private var platform: Platform = .wx
+    @State private var addingPlatform = false
     @State private var picking: Pick?
     /// What 发布 was pressed for, kept while the sheet is up: the platform shown, and the others not gone out yet offered
     /// to go along, as on a 发布稿 of photos. Handed to the sheet as one value (once they go out they are not drafts any
@@ -219,13 +220,44 @@ struct ArticleView: View {
     /// The platforms on top, as on a 发布稿 of photos: the one shown filled, the others a tap away, 「+」 for the rest.
     private func platformChips(_ d: Draft) -> some View {
         let missing = Platform.article.filter { d.target(on: $0) == nil }
-        return ScrollView(.horizontal, showsIndicators: false) {
+        return VStack(alignment: .leading, spacing: 8) {
+            platformBar(d, canAdd: !missing.isEmpty)
+            if addingPlatform {
+                ForEach(missing) { option in
+                    Button {
+                        withAnimation(.smooth(duration: 0.2)) {
+                            addingPlatform = false
+                            store.addTarget(pid, to: d.id, platform: option)
+                            platform = option
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            PlatformMark(key: option.rawValue)
+                            Text(option.label)
+                            if option == .x { Text("需要 X 会员").font(.footnote).foregroundStyle(.secondary) }
+                            Spacer()
+                            Image(systemName: "plus").foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("add-\(option.rawValue)")
+                }
+            }
+        }
+    }
+
+    private func platformBar(_ d: Draft, canAdd: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(d.posts()) { post in
                     let picked = post.platform == platform
                     // Once 发布 was pressed the chip says where it stands in a word; the one shown opens the whole of it.
                     let detail = picked && !post.isDraft
                     let button = Button {
+                        addingPlatform = false
                         if detail { takeBackError = nil; detailOpen = true } else { withAnimation(.smooth(duration: 0.2)) { platform = post.platform } }
                     } label: {
                         HStack(spacing: 6) {
@@ -248,24 +280,14 @@ struct ArticleView: View {
                         .presentationCompactAdaptation(.popover)
                     }
                 }
-                if !missing.isEmpty {
-                    Menu {
-                        ForEach(missing) { pl in
-                            Button {
-                                store.addTarget(pid, to: d.id, platform: pl)
-                                withAnimation { platform = pl }
-                            } label: {
-                                Text(pl.label)
-                                // Said where it is picked: X takes a long post from its members only.
-                                if pl == .x { Text("需要 X 会员") }
-                            }
-                            .accessibilityIdentifier("add-\(pl.rawValue)")
-                        }
+                if canAdd {
+                    Button {
+                        withAnimation(.smooth(duration: 0.2)) { addingPlatform.toggle() }
                     } label: {
-                        Image(systemName: "plus").font(.subheadline.weight(.semibold)).frame(height: 20)
+                        Image(systemName: addingPlatform ? "xmark" : "plus").font(.subheadline.weight(.semibold)).frame(height: 20)
                     }
                     .glassButton()
-                    .accessibilityLabel("添加平台")
+                    .accessibilityLabel(addingPlatform ? "收起可选平台" : "添加平台")
                     .accessibilityIdentifier("addPlatform")
                 }
             }
@@ -354,7 +376,7 @@ struct ArticleView: View {
                                 TextField("标题", text: Binding(get: { a.title }, set: { v in edit { $0.title = v } }), axis: .vertical)
                                     .font(.system(size: 30, weight: .bold))
                                     .accessibilityIdentifier("article-title")
-                                if platform == .xhs { titleCount(a) }
+                                if platform == .xhs { counters(a) }
                             }
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(Array(a.blocks.enumerated()), id: \.element.id) { i, b in
@@ -428,12 +450,16 @@ struct ArticleView: View {
         .glassButton()
     }
 
-    /// 小红书 takes 20 characters of title, said as on a 发布稿 of photos.
-    private func titleCount(_ a: Article) -> some View {
+    private func counters(_ a: Article) -> some View {
         let n = a.title.count
-        return Text(verbatim: "\(n)/20").font(.caption).monospacedDigit()
-            .foregroundStyle(n > 20 ? Color.red : Color.secondary)
-            .accessibilityIdentifier("article-title-count")
+        return VStack(alignment: .trailing, spacing: 6) {
+            Text(verbatim: "\(n)/20").font(.caption).monospacedDigit()
+                .foregroundStyle(n > 20 ? Color.red : Color.secondary)
+                .accessibilityIdentifier("article-title-count")
+            if let count = BodyCount(platform: .xhs, title: a.title, body: a.words, article: true) {
+                BodyCounter(value: count)
+            }
+        }
     }
 
     /// A 小红书 note has no summary: the field is 公众号's and X's.
@@ -476,7 +502,8 @@ struct ArticleView: View {
 
     private func countLine(_ a: Article) -> some View {
         let shots = a.blocks.compactMap(\.photo).count
-        return Text("正文 \(a.count) 字" + (shots > 0 ? " · \(shots) 张照片" : ""))
+        let words = platform == .xhs ? a.words.unicodeScalars.count : a.count
+        return Text("正文 \(words) 字" + (shots > 0 ? " · \(shots) 张照片" : ""))
             .font(.footnote).foregroundStyle(.secondary).numbers()
             .frame(maxWidth: .infinity)
     }
@@ -492,7 +519,7 @@ struct ArticleView: View {
                         TextField("标题", text: Binding(get: { a.title }, set: { v in edit { $0.title = v } }), axis: .vertical)
                             .font(.title2.weight(.bold))
                             .accessibilityIdentifier("article-title")
-                        if platform == .xhs { titleCount(a) }
+                        if platform == .xhs { counters(a) }
                     }
                     if platform != .xhs {
                         summaryField(a).font(.subheadline)
@@ -771,7 +798,7 @@ struct ArticleXHSPreview: View {
                     Text("小红书标题最多 20 字，后面的不会发出").font(.footnote).foregroundStyle(.orange)
                 }
                 if !article.words.isEmpty {
-                    Text(String(article.words.prefix(Draft.xhsWords))).font(.system(size: 15.5)).lineSpacing(5)
+                    Text(article.words).font(.system(size: 15.5)).lineSpacing(5)
                 }
             }
             .padding(16)

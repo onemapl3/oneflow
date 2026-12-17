@@ -49,7 +49,7 @@ struct PairedPublisher: Codable, Hashable, Identifiable {
     var connection: String {
         if cloudOnly { return "iCloud 同步" }
         if onLAN { return "同一 Wi-Fi 网络" }
-        return "自建服务器"
+        return OfficialRelay.isOfficial(relay) ? "OneFlow 官方服务器" : "自建服务器"
     }
 
     static func key(relay: URL, publisher: String) -> String {

@@ -147,8 +147,17 @@ struct ProjectTile: View {
             .aspectRatio(1, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: PF.thumbRadius, style: .continuous))
             Text(project.name).font(.headline).lineLimit(1)
-            Text("\(project.countText) · \(project.collections.count) 个合集")
-                .font(.subheadline).foregroundStyle(.secondary).numbers()
+            let (photos, videos) = project.mediaCounts
+            let collections = project.collections.count
+            let summary = "\(Project.countText(photos: photos, videos: videos)) · \(collections) 个合集"
+            ViewThatFits(in: .horizontal) {
+                Text(summary)
+                Text("照片\(photos)·视频\(videos)·合集\(collections)")
+                Text("\(Image(systemName: "photo")) \(photos)  \(Image(systemName: "video")) \(videos)  \(Image(systemName: "rectangle.stack")) \(collections)")
+            }
+            .font(.subheadline).foregroundStyle(.secondary).numbers()
+            .lineLimit(1).allowsTightening(true)
+            .accessibilityLabel(summary)
             // Another device's: where it is, in grey; a small dot only when it cannot be changed now or edits are pending.
             if project.isRemote {
                 let st = space.originStatus(for: project)
@@ -621,7 +630,11 @@ struct SettingsView: View {
                         .accessibilityIdentifier("publisher-row")
                 }
                 if machine.spots.isEmpty {
-                    Text("配对后，发布稿由发布机用它登录的账号发出。").foregroundStyle(.secondary)
+                    // The official relay chosen: its 发布机 come by signing in on the Mac, not by pairing.
+                    Text(cloud.effective == .official
+                         ? "在 Mac 的 OneFlow 里打开「当发布机」、用同一个 Apple 账户登录，就会出现在这里。"
+                         : "配对后，发布稿由发布机用它登录的账号发出。")
+                        .foregroundStyle(.secondary)
                         .accessibilityIdentifier("publisher-none")
                 }
                 Button {
@@ -633,21 +646,23 @@ struct SettingsView: View {
             } header: {
                 Text("发布机")
             } footer: {
-                Text(machine.spots.isEmpty ? "未配对时，朋友圈仍可存入相簿后手动发布。" : "Mac 不能发实况，iPad 和手机能发。")
-                    .accessibilityIdentifier("publisher-list-note")
+                if machine.spots.isEmpty {
+                    Text("未配对时，朋友圈仍可存入相簿后手动发布。登着同一 Apple 账户的 Mac 发布机不用配对：在下方「传送方式」选 iCloud 同步，它就会出现。")
+                        .accessibilityIdentifier("publisher-list-note")
+                }
             }
             Section {
-                // How a post gets to a 发布机 when this phone is not on its Wi-Fi network: the same for every one.
-                if !machine.spots.isEmpty {
-                    NavigationLink { TransportPage() } label: {
-                        LabeledContent {
-                            Text(cloud.effective?.title ?? "未选择")
-                        } label: {
-                            Label("传送方式", systemImage: "arrow.left.arrow.right")
-                        }
+                // How a post gets to a 发布机 when this phone is not on its Wi-Fi network: the same for every one. Also before
+                // any is paired: a Mac 发布机 with no server pairs with nobody and is found only through iCloud; with an
+                // official relay, signing in there is how the first one comes.
+                NavigationLink { TransportPage() } label: {
+                    LabeledContent {
+                        TransportChosen()
+                    } label: {
+                        Label("传送方式", systemImage: "arrow.left.arrow.right")
                     }
-                    .accessibilityIdentifier("settings-transport")
                 }
+                .accessibilityIdentifier("settings-transport")
                 if PublisherMode.offered {
                     NavigationLink { PublisherModeView() } label: { PublisherModeRow() }
                         .accessibilityIdentifier("settings-publisher-mode")
@@ -720,7 +735,7 @@ struct SettingsView: View {
             } header: {
                 Text("出图")
             } footer: {
-                Text("视频画质用于直接发布的视频：选「原画」不重新压缩；选 1080p 或 720p 时，只压比它大的视频，低的不会放大。音乐视频清晰度只管照片合成的视频。")
+                Text("原画不压缩，其他档只压缩超过所选分辨率的视频。音乐视频单独设置。")
             }
             Section {
                 MusicLibraryRow()
@@ -733,6 +748,7 @@ struct SettingsView: View {
                 LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
             }
         }
+        .macListMargins(largeTitle: true, actions: false)
         .navigationTitle("设置")
         .tabTitle()
         // 发布机 opened from elsewhere: a pairing link, the demo route `publisher`.

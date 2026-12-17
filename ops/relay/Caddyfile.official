@@ -1,0 +1,16 @@
+# /etc/caddy/Caddyfile on an official relay (README「从零搭一台对外的中转」); relay.example.com is your own domain. The tunnel is the door people use; this is the door on the
+# machine's own address, kept for going back to plain DNS (cf-tunnel.sh rollback; Caddy gets its certificate once DNS points here).
+relay.example.com {
+	reverse_proxy 127.0.0.1:8091 {
+		# The relay limits pairing tries per client address; it reads this header (it was written for the Cloudflare tunnel).
+		header_up CF-Connecting-IP {remote_host}
+		flush_interval -1
+	}
+	log {
+		output file /var/log/caddy/relay-access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		format json
+	}
+}

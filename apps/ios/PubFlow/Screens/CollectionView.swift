@@ -38,9 +38,7 @@ struct CollectionView: View {
     /// Where a ⇧-click run starts (the last photo clicked in 选择), Mac.
     @State private var anchor: String?
     @State private var seen = GridSeen()
-    #if targetEnvironment(macCatalyst)
     @ObservedObject private var space = SpaceSync.shared
-    #endif
 
     var body: some View {
         if let p = store.project(pid), let c = p.collection(cid) {
@@ -93,6 +91,9 @@ struct CollectionView: View {
         }
         .background {
             Color.clear.folderChooser(isPresented: $exporting) { folder in save(exportIDs, p, c, folder: folder) }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if p.isRemote { RemoteTransferBar() }
         }
         // 文件 → 导出到文件夹… (⇧⌘E), when this collection is in front: the picked photos, else the highlighted one.
         .onChange(of: router.menuAsk) { _, ask in
@@ -153,8 +154,8 @@ struct CollectionView: View {
                             .accessibilityIdentifier("collection-add-photos")
                         let edited = c.ids.compactMap { p.item($0) }.filter(\.isEdited).count
                         // The Mac: all of them, edited ones as JPEGs and the rest as their originals.
-                        Button(Dev.isMac ? "导出全部 \(c.ids.count) 张到文件夹…" : "存入相簿（已编辑 \(edited) 张）", systemImage: "square.and.arrow.down") { save(c.ids, p, c) }
-                            .disabled((Dev.isMac ? c.ids.isEmpty : edited == 0) || saving)
+                        Button(Dev.isMac ? "导出全部 \(c.ids.count) 张到文件夹…" : p.isRemote ? "存入相簿（\(c.ids.count) 张）" : "存入相簿（已编辑 \(edited) 张）", systemImage: "square.and.arrow.down") { save(c.ids, p, c) }
+                        .disabled((Dev.isMac ? c.ids.isEmpty : edited == 0 && !p.isRemote) || saving)
                         Button("重命名", systemImage: "pencil") { newName = c.name; renaming = true }
                         Divider()
                         Button("删除合集", systemImage: "trash", role: .destructive) { confirmDelete = true }
@@ -204,6 +205,7 @@ struct CollectionView: View {
                         newPost = true
                     } label: {
                         Text(selected.isEmpty ? "创建发布稿" : "创建发布稿（\(selected.count)）")
+                            .fixedSize(horizontal: Dev.isMac, vertical: false)
                     }
                     .glassProminentButton()
                     .disabled(selected.isEmpty)
@@ -214,11 +216,18 @@ struct CollectionView: View {
                 ToolbarItem(placement: .bottomBar) {
                     // It makes drafts, one per platform; they go out from there.
                     Button { newPost = true } label: {
+                        #if targetEnvironment(macCatalyst)
+                        Text("\(Image(systemName: "plus")) 新建发布稿")
+                            .padding(.horizontal, 6)
+                            .fixedSize()
+                            .accessibilityLabel("新建发布稿")
+                        #else
                         HStack(spacing: 5) {
                             Image(systemName: "plus")
                             Text("新建发布稿")
                         }
                         .padding(.horizontal, 6)
+                        #endif
                     }
                     .glassProminentButton()
                     .disabled(c.ids.isEmpty)
@@ -288,14 +297,14 @@ struct CollectionView: View {
             exporting = true
             return
         }
-        guard edited > 0 || folder != nil else {
+        guard edited > 0 || folder != nil || p.isRemote else {
             toaster.show("所选照片均未编辑，原图已在系统相册中")
             return
         }
         saving = true
         toaster.show(folder == nil ? "正在存入 \(edited) 张…" : "正在导出 \(picked.count) 张…")
         Task {
-            let out = await AlbumSaver.save(picked, styles: nil, store: store, library: library, folder: folder)
+            let out = await AlbumSaver.save(picked, styles: nil, store: store, library: library, folder: folder, project: p)
             saving = false
             if selecting { selecting = false; selected = [] }
             toaster.show(folder.map { AlbumSaver.message(out, folder: $0) } ?? AlbumSaver.message(out))

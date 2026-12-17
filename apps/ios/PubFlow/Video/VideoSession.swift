@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Photos
 import SwiftUI
 
@@ -183,6 +184,30 @@ enum BeatCache {
     }
 }
 
+#if targetEnvironment(macCatalyst)
+/// A Catalyst window can remain visible and its scene active after switching apps. Also catch
+/// UIKit background transitions (minimizing or moving to another Space). Returning never starts playback.
+@MainActor
+final class MacPreviewActivity {
+    private var changes: AnyCancellable?
+    private(set) var active = true
+
+    init(pause: @escaping @MainActor () -> Void) {
+        let center = NotificationCenter.default
+        let resign = Notification.Name("NSApplicationDidResignActiveNotification")
+        let activate = Notification.Name("NSApplicationDidBecomeActiveNotification")
+        changes = Publishers.MergeMany([resign, activate, UIApplication.willResignActiveNotification,
+                                        UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification]
+            .map { center.publisher(for: $0) })
+            .sink { [weak self] notification in
+                guard let self else { return }
+                self.active = notification.name == activate || notification.name == UIApplication.didBecomeActiveNotification
+                if !self.active { pause() }
+            }
+    }
+}
+#endif
+
 /// One draft's music video while it is shown: the live preview (an AVPlayer whose frames the renderer draws), the
 /// timetable, and the edits with undo. The 发布稿 page's card and the editor share it.
 @MainActor
@@ -211,6 +236,9 @@ final class VideoSession: ObservableObject {
     private var holding = false
     private var unsaved: VideoEdit?
     private var resign: NSObjectProtocol?
+    #if targetEnvironment(macCatalyst)
+    private var activity: MacPreviewActivity?
+    #endif
     private var frames: VideoFrames?
     private struct FrameKey: Equatable {
         var common: String
@@ -247,6 +275,9 @@ final class VideoSession: ObservableObject {
         self.locked = locked
         self.save = save
         player.isMuted = SimQuiet.muteOutput
+        #if targetEnvironment(macCatalyst)
+        activity = MacPreviewActivity { [weak self] in self?.pause() }
+        #endif
         Self.soundReady()
         resign = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveNow() }
@@ -524,6 +555,9 @@ final class VideoSession: ObservableObject {
     // MARK: playing
 
     func togglePlay() {
+        #if targetEnvironment(macCatalyst)
+        guard activity?.active == true else { return }
+        #endif
         if playing {
             player.pause()
         } else {
@@ -583,6 +617,9 @@ final class VideoSession: ObservableObject {
 
     /// Plays from the start (试听 a part of the song just picked: the player made again for it starts there too).
     func playFromStart() {
+        #if targetEnvironment(macCatalyst)
+        guard activity?.active == true else { return }
+        #endif
         seek(0, exact: true)
         Self.soundOn()
         player.play()

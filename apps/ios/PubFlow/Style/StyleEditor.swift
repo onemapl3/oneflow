@@ -152,7 +152,8 @@ struct StyleEditor: View {
             topBar
             if Dev.isMac {
                 HStack(spacing: 0) {
-                    preview
+                    // Off the window's bottom edge.
+                    preview.padding(.bottom, 20)
                     VStack(spacing: 0) {
                         panelTabs
                         panel.frame(maxHeight: .infinity)
@@ -1463,6 +1464,9 @@ struct StyleEditor: View {
                         supportsOpacity: false)
                 .labelsHidden()
                 .opacity(0.02)
+                // The Mac's well is a 48x24 capsule: kept to the swatch, not a faint bar out of its sides on a dark page.
+                .frame(width: 30, height: 30)
+                .clipShape(Circle())
                 .accessibilityLabel("其他颜色")
                 .accessibilityAddTraits(on ? .isSelected : [])
                 .accessibilityIdentifier(id)
@@ -1608,10 +1612,12 @@ struct StyleEditor: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(h)
             }
-            ColorPicker("", selection: Binding(get: { Color(uiColor: UIColor(hex: hex.wrappedValue == FrameStyle.autoColor ? "#8A8580" : hex.wrappedValue)) },
-                                               set: { hex.wrappedValue = $0.hexString }), supportsOpacity: false)
-                .labelsHidden()
-                .accessibilityIdentifier("color-\(id)")
+            // The quiet swatch of the effect rows, not the bare system well: on the Mac that is a capsule of the color in
+            // use, an empty-looking dark bar after the 背景 circles.
+            let picked = hex.wrappedValue != FrameStyle.autoColor && !swatches.contains(hex.wrappedValue.uppercased())
+            colorWell(hex.wrappedValue == FrameStyle.autoColor ? "#8A8580" : hex.wrappedValue, on: picked, id: "color-\(id)") {
+                hex.wrappedValue = $0
+            }
         }
     }
 
@@ -1871,17 +1877,6 @@ private struct SpreadSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-    }
-}
-
-extension Color {
-    /// "#RRGGBB" of an sRGB color.
-    var hexString: String {
-        let ui = UIColor(self)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        func c(_ v: CGFloat) -> Int { Int((min(max(v, 0), 1) * 255).rounded()) }
-        return String(format: "#%02X%02X%02X", c(r), c(g), c(b))
     }
 }
 

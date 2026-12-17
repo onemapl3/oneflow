@@ -70,16 +70,13 @@ struct MusicVideoCardRow: View {
     let frozen: Bool
     let edit: () -> Void
 
-    static var maxHeight: CGFloat { (UIScreen.main.bounds.height * 0.72).rounded() }
-
     @ViewBuilder
     static func stage<Content: View>(_ ratio: Double, @ViewBuilder _ content: () -> Content) -> some View {
         content()
             .aspectRatio(ratio, contentMode: .fit)
             .overlay { Rectangle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5).allowsHitTesting(false) }
-            .padding(12)
-            .frame(maxWidth: .infinity, maxHeight: maxHeight)
-            .background(Color(.secondarySystemBackground))
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
     }
 
     var body: some View {

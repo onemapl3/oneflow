@@ -22,12 +22,13 @@ struct MacPublisherView: View {
     @State private var adding: WebSite?
     @State private var removing: WebAccount?
     @State private var checking = false
+    @State private var firstDevice = false
+    @ObservedObject private var space = SpaceSync.shared
 
     var body: some View {
         Form {
             Section {
-                BrandToggle("当发布机", isOn: Binding(get: { worker.running }, set: { worker.setOn($0) }))
-                    .disabled(!worker.hasToken && !worker.running)
+                BrandToggle("当发布机", isOn: Binding(get: { worker.running }, set: { turn($0) }))
                     .accessibilityIdentifier("mac-publisher-on")
                 LabeledContent("模型", value: MacBrain.source ?? "未登录")
             } footer: {
@@ -64,6 +65,7 @@ struct MacPublisherView: View {
         }
         .navigationTitle("这台 Mac 当发布机")
         .sheet(item: $adding) { site in MacAddAccountSheet(site: site) }
+        .sheet(isPresented: $firstDevice) { MacFirstDeviceSheet() }
         .confirmationDialog("移除这个账号？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { a in
             Button("移除「\(a.label)」", role: .destructive) { accounts.forget(a, removeProfile: true) }
@@ -72,11 +74,32 @@ struct MacPublisherView: View {
         }
     }
 
+    /// On: as it was when this Mac is a 发布机 already; in its space on the official relay, opened there at once; the official
+    /// relay chosen but not signed in (a stranger's first time), the small panel to sign in with Apple; else iCloud only.
+    private func turn(_ on: Bool) {
+        guard on, !worker.hasToken else { return worker.setOn(on) }
+        if space.officialIdentity != nil {
+            Task { try? await worker.becomeSpacePublisher() }
+        } else if viaCloud {
+            worker.setOn(true)
+        } else {
+            firstDevice = true
+        }
+    }
+
+    /// No 发布机 token, not signed in, and the official relay not the way chosen (跳过 on the first page is iCloud): on, it
+    /// takes posts from iCloud only; with the official relay chosen, the small panel signs in first.
+    private var viaCloud: Bool {
+        !worker.hasToken && space.officialIdentity == nil && !(OfficialRelay.offered && cloud.effective == .official)
+    }
+
     @ViewBuilder private var receiving: some View {
         Section {
             if !worker.running {
-                Text("开启后从自建服务器接收").foregroundStyle(.secondary)
+                Text(viaCloud ? "开启后经 iCloud 同步接收" : worker.after("开启后从") + "接收").foregroundStyle(.secondary)
                     .accessibilityIdentifier("mac-publisher-listening-off")
+            } else if worker.cloudOnly {
+                Text(cloud.cloudLine).accessibilityIdentifier("mac-publisher-listening")
             } else {
                 Text(cloud.listening ? cloud.listeningLine(server: serverLine) : serverLine)
                     .accessibilityIdentifier("mac-publisher-listening")
@@ -84,16 +107,19 @@ struct MacPublisherView: View {
         } header: {
             Text("接收途径")
         } footer: {
-            if worker.running {
-                Text(cloud.listening ? "手机经自建服务器交来的发布稿由本机直接领取；经 iCloud 交来的先转到自建服务器，同一条稿只发一次。"
-                                     : "手机经自建服务器交来的发布稿由本机直接领取。")
+            if worker.cloudOnly {
+                Text("登着同一个 Apple 账户的设备经 iCloud 同步交来的发布稿由本机直接领取。")
+            } else if worker.running {
+                let via = "手机" + worker.after("经") + "交来的发布稿由本机直接领取"
+                Text(cloud.listening ? via + "；经 iCloud 交来的" + worker.after("先转到") + "，同一条稿只发一次。" : via + "。")
             }
         }
     }
 
     private var serverLine: String {
-        if worker.problem != nil { return "自建服务器未连接" }
-        return worker.lastSeen == nil ? "正在连接自建服务器" : "自建服务器已连接"
+        let s = worker.serverName
+        if worker.problem != nil { return s + "未连接" }
+        return worker.lastSeen == nil ? "正在连接" + s : s + "已连接"
     }
 }
 
@@ -245,7 +271,7 @@ struct MacAddAccountSheet: View {
                         Image(uiImage: i).interpolation(.none).resizable().scaledToFit().frame(width: 240, height: 240)
                             .accessibilityLabel("登录二维码")
                     }
-                    Text("请用\(site.scanApp ?? site.name) App 扫描二维码登录。")
+                    Text(Machine.howToLogIn(site.rawValue, on: "这台 Mac"))
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)

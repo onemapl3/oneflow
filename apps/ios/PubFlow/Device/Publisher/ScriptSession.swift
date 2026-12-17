@@ -153,10 +153,12 @@ final class ScriptSession {
     var modelPlatform: [String]?
     /// What the fixed steps say about 小红书's suggested topics, after the outcome (`XHSTopics`): 「，加了推荐话题 #…」.
     var topicsNote = ""
+    #if PUBFLOW_TESTING
     /// Screenshots kept in the record so far (a 试运行's steps, `XHSLiveScript.keep`).
     var shots = 0
     /// A 试运行 (its pictures are test ones): pictures of the steps are kept in the record only then.
     var dryRun = false
+    #endif
     /// Screenshots a step asked for (`shot`), and how long they took altogether.
     private(set) var screenshotsTaken = 0
     private(set) var screenshotTime: Duration = .zero
@@ -438,7 +440,7 @@ final class ScriptSession {
     func post(_ e: ScreenElement, _ why: String) async throws -> ScreenRead {
         if let modelService, !modelService.allowed { throw PublishFailure(reason: PhoneAgent.sharingMessage) }
         guard mayPost else {
-            throw PublishFailure(reason: "已拦下：这次是试运行，不点「\(e.label)」（\(why)）")
+            throw PublishFailure(reason: "已拦下：没有确认发布，不点「\(e.label)」（\(why)）")
         }
         guard let current = screen.element(e.number), current.role == e.role, current.text == e.text else {
             throw PublishFailure(reason: "屏幕变了，要点的「\(e.label)」不在最新一次读屏里（\(why)）")

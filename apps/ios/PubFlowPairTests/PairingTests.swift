@@ -247,6 +247,15 @@ final class PairingTests: XCTestCase {
         }
     }
 
+    /// A relay that turns a post away says why in Chinese: the failure shows its words, not only the code. Without words
+    /// the code is said as before.
+    func testRefusalSaysTheRelaysReason() {
+        let why = "这个月经官方服务器传的文件已满 30 GB，新的稿和跨设备传图要等到 1 月 1 日；已经交出去的稿照常发。"
+        let said = RouteFailure.say(RelayError.http(429, #"{"error": "\#(why)"}"#), way: .server, name: "")
+        XCTAssertTrue(said.contains(why), said)
+        XCTAssertTrue(RouteFailure.say(RelayError.http(429, #"{"error": "rate limited"}"#), way: .server, name: "").contains("429"))
+    }
+
     func testWaitingOnALostAnswerAsSaidBefore() {
         XCTAssertTrue(RelayError.isUncertain(RelayError.uncertain.localizedDescription))
         XCTAssertTrue(RelayError.isUncertain("没收到中转站的回执，正在确认"))
@@ -324,7 +333,7 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(Machine.ago(now.addingTimeInterval(-30), now: now), "刚刚")
         XCTAssertEqual(Machine.ago(now.addingTimeInterval(-12 * 60 - 5), now: now), "12 分钟前")
         XCTAssertEqual(Machine.ago(now.addingTimeInterval(-3 * 3600 - 5), now: now), "3 小时前")
-        XCTAssertEqual(Machine.howToLogIn("sph", on: "Mac mini"), "在Mac mini的 ego lite 浏览器里打开视频号助手，用微信扫码登录")
+        XCTAssertEqual(Machine.howToLogIn("sph", on: "Mac mini"), "请用视频号管理员的微信扫描 OneFlow 显示的二维码，在手机上确认登录。")
         XCTAssertEqual(StatusSync.say([]), nil)
         XCTAssertEqual(StatusSync.say(["抖音「小路」需处理"]), "抖音「小路」需处理")
         XCTAssertEqual(StatusSync.say(["抖音「小路」需处理", "小红书「远足」发布失败"]), "2 条发布要处理，其中抖音「小路」需处理")

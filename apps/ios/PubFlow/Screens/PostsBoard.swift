@@ -69,7 +69,6 @@ struct PostsBoard: View {
     @EnvironmentObject private var toaster: Toaster
     @EnvironmentObject private var library: PhotoLibrary
     @EnvironmentObject private var router: Router
-    @State private var macTrailing: CGFloat?
     @State private var asking: NewPostPlatforms.Kind?
     /// Picked in `asking`: what to make next, once that sheet is gone.
     @State private var making: NewPostPlatforms.Kind?
@@ -290,11 +289,7 @@ struct PostsBoard: View {
         // The cards close together, apart enough to read as one 发布稿 each.
         .listSectionSpacing(12)
         .contentMargins(.top, 4, for: .scrollContent)
-        // On the Mac the cards' right edge under that of +: the bar has its buttons 14 in from the column's edge, its title
-        // 20 (the list's own margin, so the cards' left edge is under 发布 already). A list's margin is from its own edge,
-        // the window's, not from the column's: the column's side (the safe area) and the 14.
-        .contentMargins(.trailing, macTrailing, for: .scrollContent)
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.trailing } action: { if Dev.isMac { macTrailing = $0 + 14 } }
+        .macListMargins(largeTitle: scope == .all, actions: true)
         .macColumn(PF.macList)
         .navigationTitle(scope == .all ? "发布" : "发布稿")
         .navigationSubtitle(editMode.isEditing ? pickedNote(all) : subtitle)

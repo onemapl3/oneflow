@@ -1,5 +1,6 @@
 // ego-browser script for the Mac worker. Only the final click submits a contribution or dynamic.
 const D = __DATA__;
+__PLAIN_TOPICS__
 __NATIVE_SCHEDULE__
 const SPACE = D.accountSpace ?? D.space ?? "pubflow 发布";
 const VIDEO_URL = "https://member.bilibili.com/platform/upload/video/frame";
@@ -42,15 +43,13 @@ async function stepShot(page, name, selector) {
   await page.screenshot({ path: D.shot.replace(/\.png$/, "-" + name + ".png") });
 }
 
+let topicNote = "";
+
 async function videoTags(page) {
   const body = D.body || "";
   const hashtag = /[#＃]([\p{L}\p{N}\p{M}_-]+)(?:[#＃](?![\p{L}\p{N}\p{M}_-]))?/gu;
   const topics = [...body.matchAll(hashtag)].map(match => match[1]);
-  const wanted = [...new Set([...topics, ...tags])].slice(0, 10);
-  if (!wanted.length) {
-    await wait(page, sel => document.querySelector(sel)?.textContent.trim(), RECOMMENDED_TAG, "没有可用的分区推荐标签");
-    wanted.push(await page.evaluate(sel => document.querySelector(sel).textContent.trim(), RECOMMENDED_TAG));
-  }
+  const wanted = [...new Set([...topics, ...tags])];
   // B站 may have prefilled a previous recommendation while it was uploading the video.
   const chips = sel => Array.from(document.querySelectorAll(sel), el => el.textContent.trim());
   for (const old of await page.evaluate(chips, TAG_CHIP)) {
@@ -63,14 +62,39 @@ async function videoTags(page) {
     }, { old, sel: TAG_CHIP });
     if (remove) await page.click("[data-pubflow-tag-remove]", { label: "移除预填标签" });
   }
-  for (const tag of wanted) {
-    if ((await page.evaluate(chips, TAG_CHIP)).includes(tag)) continue;
-    await page.fill(TAG_INPUT, tag);
-    await page.press(TAG_INPUT, "Enter");
-    await wait(page, ({ tag, sel }) => [...document.querySelectorAll(sel)].some(e => e.textContent.trim() === tag),
-      { tag, sel: TAG_CHIP }, "标签没加上：" + tag, 5000);
+  async function tryTag(tag) {
+    try {
+      await page.fill(TAG_INPUT, tag, { timeout: 5000 });
+      await page.press(TAG_INPUT, "Enter", { timeout: 5000 });
+      await page.waitForFunction(({ tag, sel }) => [...document.querySelectorAll(sel)].some(e => e.textContent.trim() === tag),
+        { tag, sel: TAG_CHIP }, { timeout: 5000 });
+    } catch (e) {
+      if (/permission prompt|now controls|TASK_SPACE_NAME_IN_USE/i.test(String(e))) throw e;
+      // A rejected tag can still be in the input. The chips below decide what actually stuck.
+      await page.fill(TAG_INPUT, "", { timeout: 2000 }).catch(() => {});
+    }
   }
-  const applied = await page.evaluate(chips, TAG_CHIP);
+  let applied = await page.evaluate(chips, TAG_CHIP);
+  for (const tag of wanted) {
+    if (applied.length >= 10) break;
+    if (applied.includes(tag)) continue;
+    await tryTag(tag);
+    applied = await page.evaluate(chips, TAG_CHIP);
+  }
+  // B 站 can require a tag. Use its category suggestions only when no requested tag made it.
+  if (!applied.length) {
+    await page.waitForSelector(RECOMMENDED_TAG, { state: "visible", timeout: 5000 }).catch(() => {});
+    const suggestions = await page.evaluate(chips, RECOMMENDED_TAG);
+    for (const tag of new Set(suggestions)) {
+      if (!tag || wanted.includes(tag)) continue;
+      wanted.push(tag);
+      await tryTag(tag);
+      applied = await page.evaluate(chips, TAG_CHIP);
+      if (applied.length) break;
+    }
+  }
+  const missed = wanted.filter(tag => !applied.includes(tag));
+  if (missed.length) topicNote = "。话题没选上，已跳过：" + missed.map(t => "#" + t).join("、");
   return body.replace(hashtag, (whole, topic) => applied.includes(topic) ? "" : whole);
 }
 
@@ -173,9 +197,22 @@ async function fillDynamic(page) {
   await page.waitForSelector(DYNAMIC_TEXT, { state: "visible", timeout: 20000 });
   const existing = await page.evaluate(sel => document.querySelector(sel)?.innerText.replace(/[\s\u200b-\u200d\ufeff]+/g, ""), DYNAMIC_TEXT);
   if (existing || !await page.evaluate(imagesReady, 0)) throw Error("动态编辑器里已有草稿");
-  const body = [D.title, D.body, tags.map(t => "#" + t + "#").join(" ")].filter(Boolean).join("\n\n");
+  const caption = [D.title, D.body].filter(Boolean).join("\n\n");
+  let body = [caption, tags.map(t => "#" + t + "#").join(" ")].filter(Boolean).join("\n\n");
   filled = true;
-  if (body) await fillText(page, DYNAMIC_TEXT, body);
+  if (body) {
+    try {
+      await fillText(page, DYNAMIC_TEXT, body);
+    } catch (error) {
+      if (!tags.length || error.message !== "编辑器里回读的文字和稿子不一致") throw error;
+      const actual = await page.evaluate(sel => document.querySelector(sel)?.innerText, DYNAMIC_TEXT);
+      const normalize = value => value.replace(/#([^#\s]+)#/g, "#$1").replace(/[\s\u200b-\u200d\ufeff]/g, "");
+      const note = plainTopicNote(caption, actual, tags, tags, normalize);
+      if (!note) throw error;
+      topicNote = note;
+      body = actual;
+    }
+  }
   const PIC = COMPOSER + ' :is([title*="图片"],[aria-label*="图片"],.bili-dyn-publishing__tools__item.pic,.bili-dyn-publishing__tools__item--pic)';
   if (!await page.evaluate(sel => !!document.querySelector(sel), IMAGE_INPUT)) {
     const chooser = page.waitForFileChooser({ timeout: 10000 });
@@ -235,10 +272,10 @@ async function publish() {
     await page.screenshot({ path: D.shot });
     if (D.dry) {
       const visibility = D.visibility && D.visibility !== "public" ? "。此可见范围暂不支持正式发布" : "";
-      return { state: "done", message: "试运行完成，" + (video ? "视频已上传，停在「立即投稿」前" : "停在动态「发布」前") + visibility + aside() };
+      return { state: "done", message: "试运行完成，" + (video ? "视频已上传，停在「立即投稿」前" : "停在动态「发布」前") + topicNote + visibility + aside() };
     }
     await confirmTime();
-    console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), ...submittedText }));
+    console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), topicNote, ...submittedText }));
     attempted = true;
     await page.click('[data-pubflow-bili-submit]:text-is("' + label + '")', { label });
     await wait(page, isVideo => {
@@ -248,7 +285,7 @@ async function publish() {
       return [...receipts].some(el => el.getClientRects().length && expected.test(el.innerText)) ||
         (isVideo && location.hostname === "member.bilibili.com" && /\/success\b/.test(location.pathname) && expected.test(document.body.innerText));
     }, video, "未看到成功回执", 60000);
-    return { state: "submitted", message: "哔哩哔哩已提交" + aside() };
+    return { state: "submitted", message: "哔哩哔哩已提交" + topicNote + aside() };
   } catch (e) {
     await page.screenshot({ path: D.shot }).catch(() => {});
     if (attempted) return { state: "needs_user", message: "已尝试提交，请先去哔哩哔哩核对结果" };
@@ -273,5 +310,5 @@ catch (e) {
   const handoff = /permission prompt|now controls|TASK_SPACE_NAME_IN_USE/i.test(msg);
   console.error(msg.slice(0, 200));
   console.log(JSON.stringify(handoff ? { state: "needs_user", handoff: true, message: "哔哩哔哩的浏览器需要本人处理" }
-    : { state: "failed", message: ("哔哩哔哩没发：" + msg).slice(0, 160) }));
+    : { state: "failed", message: ("哔哩哔哩没发：" + msg).slice(0, 160) + topicNote }));
 }

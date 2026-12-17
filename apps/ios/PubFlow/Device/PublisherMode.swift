@@ -9,16 +9,18 @@ final class PublisherMode: ObservableObject {
     nonisolated static let enabledKey = "publisherMode.enabled"
     private static let publishKey = "publisherMode.publish"
 
+    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: PublisherMode.enabledKey)
+    #if PUBFLOW_TESTING
     enum Publish: String, CaseIterable, Identifiable {
         case dry, live
         var id: String { rawValue }
         var title: String { self == .dry ? "试运行" : "正式发布" }
     }
 
-    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: PublisherMode.enabledKey)
-    @Published var publish = Build.testing ? Publish(rawValue: UserDefaults.standard.string(forKey: PublisherMode.publishKey) ?? "") ?? .dry : .live {
+    @Published var publish = Publish(rawValue: UserDefaults.standard.string(forKey: PublisherMode.publishKey) ?? "") ?? .dry {
         didSet { UserDefaults.standard.set(publish.rawValue, forKey: Self.publishKey) }
     }
+    #endif
     /// The full-screen black page while it waits: the only place the screen is kept from locking (StandbyScreen).
     @Published var standby = false {
         didSet {
@@ -40,7 +42,9 @@ final class PublisherMode: ObservableObject {
     let setup = DeviceSetup.shared
     private(set) lazy var runner: PublisherRunner = {
         let r = PublisherRunner(jobs: JobSources(lan: host, relay: relay), driver: setup.driver)
+        #if PUBFLOW_TESTING
         r.publishesForReal = { [weak self] in self?.publish == .live }
+        #endif
         // 当场发 has the screen: no job is taken meanwhile.
         r.paused = { OnDevicePublisher.shared.running }
         r.offStandby = { [weak self] in self?.offStandby }
@@ -65,14 +69,16 @@ final class PublisherMode: ObservableObject {
     private var activeObserver: NSObjectProtocol?
 
     private init() {
+        #if !PUBFLOW_TESTING
         let d = UserDefaults.standard
-        if !Build.testing, d.string(forKey: Self.publishKey) != Publish.live.rawValue {
-            d.set(Publish.live.rawValue, forKey: Self.publishKey)
+        if d.string(forKey: Self.publishKey) != "live" {
+            d.set("live", forKey: Self.publishKey)
             if enabled {
                 d.set(false, forKey: Self.enabledKey)
                 enabled = false
             }
         }
+        #endif
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
                                                                 queue: .main) { _ in
             MainActor.assumeIsolated { PublisherMode.shared.becameActive() }

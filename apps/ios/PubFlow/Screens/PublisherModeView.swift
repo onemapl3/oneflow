@@ -11,7 +11,9 @@ struct PublisherModeView: View {
     @ObservedObject private var relay = PublisherHost.shared.relay
     @ObservedObject private var screen = StandbyScreen.shared
     @State private var pairingPhone = false
+    #if PUBFLOW_TESTING
     @State private var confirmLive = false
+    #endif
     @State private var removing: HostPhone?
     @State private var checking = false
     @State private var name = PublisherHost.shared.name
@@ -56,8 +58,8 @@ struct PublisherModeView: View {
                 Text("经 iCloud 或自建服务器交来的发布稿都会收下，同一条稿只发一次，无需选择。")
             }
 
-            // 试运行 is for test builds only (the package people install always posts).
-            if Build.testing {
+            #if PUBFLOW_TESTING
+            Group {
                 Section {
                     Picker("发布方式", selection: Binding(get: { mode.publish }, set: { new in
                         if new == .live { confirmLive = true } else { mode.publish = .dry }
@@ -72,6 +74,7 @@ struct PublisherModeView: View {
                     Text("试运行：填写完成后停在发布按钮前，不发出。正式发布：填写完成后直接发布。")
                 }
             }
+            #endif
 
             checklist
 
@@ -123,12 +126,14 @@ struct PublisherModeView: View {
         .navigationTitle("当发布机")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $pairingPhone) { PhonePairingSheet() }
+        #if PUBFLOW_TESTING
         .confirmationDialog("切换为正式发布？", isPresented: $confirmLive, titleVisibility: .visible) {
             Button("正式发布", role: .destructive) { mode.publish = .live }
             Button("取消", role: .cancel) {}
         } message: {
             Text("收到的发布稿将在填写完成后直接发出。")
         }
+        #endif
         .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {
             Button("移除", role: .destructive) {

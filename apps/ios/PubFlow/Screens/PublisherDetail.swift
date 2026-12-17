@@ -188,7 +188,7 @@ struct PublisherPage: View {
             LabeledContent("连接方式", value: wayText(s))
                 .accessibilityIdentifier("publisher-detail-way")
             if showsServer(s), let p = s.publisher {
-                LabeledContent("自建服务器", value: serverText(p, s))
+                LabeledContent(OfficialRelay.isOfficial(p.relay) ? "OneFlow 官方服务器" : "自建服务器", value: serverText(p, s))
                     .accessibilityIdentifier("publisher-detail-server")
             }
         } header: {
@@ -360,7 +360,7 @@ extension Machine {
     var reachedVia: String? {
         switch way {
         case .lan?: return "同一 Wi-Fi 网络"
-        case .server?: return "自建服务器"
+        case .server?: return Way.serverName
         case .icloud?: return "iCloud 同步"
         case nil: return problem.map { _ in "连不上（见下方说明）" }
         }

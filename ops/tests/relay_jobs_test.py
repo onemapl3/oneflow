@@ -27,10 +27,11 @@ def call(method, path, tok, body=None, ctype=None):
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null")
 jpg = b"\xff\xd8" + b"0" * 200
-def new_job():
+def new_job(schedule=None):
     jid = uuid.uuid4().hex[:16]
     assert call("PUT", f"jobs/{jid}/files/01.jpg", dev, jpg, "image/jpeg")[0] == 200
     m = {"id": jid, "title": "t", "body": "b", "tags": [], "images": ["01.jpg"], "platforms": {"xhs": {"count": 1, "mode": "images"}}, "confirm": True}
+    if schedule: m["schedule"] = schedule
     code, r = call("POST", f"jobs/{jid}", dev, json.dumps(m).encode(), "application/json")
     assert code == 200, r
     return jid
@@ -162,5 +163,26 @@ try:
     call("POST", "worker/heartbeat", wk, json.dumps({"name": "M", "logins": {"sph": True, "zz": True}}).encode(), "application/json")
     code, w = call("GET", "worker", dev)
     ok("sph login passes the heartbeat", code == 200 and (w or {}).get("logins", {}).get("sph") is True and "zz" not in (w or {}).get("logins", {}), w)
+
+    # A scheduled submission is claimed again for verification. Both receipts must name the skipped topics.
+    def worker(path, payload):
+        code, result = call("POST", path, wk, json.dumps(payload).encode(), "application/json")
+        assert code == 200, (path, code, result)
+        return result
+
+    worker("worker/heartbeat", {"name": "M", "capabilities": ["nativeSchedule"]})
+    scheduled = new_job((datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds"))
+    status = f"jobs/{scheduled}/status"
+    assert worker("worker/claim", {"can": ["nativeSchedule"]})["id"] == scheduled
+    worker(status, {"platform": "xhs", "state": "running"})
+    note = "话题没选上，已跳过：#摄影、#秋天。"
+    worker(status, {"platform": "xhs", "state": "awaiting_schedule", "submitted": {"at": time.time() * 1000, "topicNote": note}})
+    assert note in call("GET", f"jobs/{scheduled}", dev)[1]["platforms"]["xhs"]["message"]
+    age(scheduled, "schedule", 1)
+    assert worker("worker/claim", {"can": ["nativeSchedule"]})["id"] == scheduled
+    worker(status, {"platform": "xhs", "state": "running"})
+    worker(status, {"platform": "xhs", "state": "done", "message": "已发布。"})
+    assert call("GET", f"jobs/{scheduled}", dev)[1]["platforms"]["xhs"]["message"] == "已发布。" + note
+    print("PASS scheduled result retains skipped topics")
 finally:
     srv.terminate()

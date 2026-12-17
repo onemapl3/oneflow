@@ -24,8 +24,6 @@ final class OnDevicePublisher: ObservableObject {
     let setup = DeviceSetup.shared
     private let jobs = LocalJobs()
     let accounts = LocalAccounts.shared
-    /// This run is 正式发布.
-    private var realRun = false
     /// What 读取账号 is doing, while it does.
     @Published private(set) var reading: String?
     private var onReport: ((String, String, String?) -> Void)?
@@ -183,6 +181,12 @@ final class OnDevicePublisher: ObservableObject {
     /// Runs one job here, now. `real`: 正式发布 (the scripts tap the Post button); otherwise they stop before it. `report`
     /// gets every progress line (`running`) and each platform's last word (`done`, `needs_user`, `failed`).
     func run(_ job: PublisherJob, real: Bool, report: @escaping (_ platform: String, _ state: String, _ message: String?) -> Void) async {
+        #if !PUBFLOW_TESTING
+        guard real else {
+            for platform in job.manifest.platforms.keys { report(platform, "failed", "没有确认正式发布，这条没有发出") }
+            return
+        }
+        #endif
         guard !running else {
             for platform in job.manifest.platforms.keys { report(platform, "failed", "上一条还在发，这条没有发") }
             return
@@ -195,8 +199,9 @@ final class OnDevicePublisher: ObservableObject {
             self?.onReport?(platform, state, message)
             return true
         }
+        #if PUBFLOW_TESTING
         runner.publishesForReal = { real }
-        realRun = real
+        #endif
         let startedLoopback = setup.loopback.status == .on
         await runner.runOnce(job)
         onReport = nil

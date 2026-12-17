@@ -189,7 +189,7 @@ async function addTopic(page, name) {
   const typed = "#" + name;
   const was = await state(page);
   if (!was || !(await toEnd(page))) return "missing";
-  await page.keyboard.type(typed, { delay: 50 });
+  await page.keyboard.type(typed, { delay: 50 }).catch(topicActionFailed);
   let landed = false;
   for (let i = 0; i < 6 && !landed; i++) {
     await page.waitForTimeout(300);
@@ -223,7 +223,7 @@ async function addTopic(page, name) {
     return (row.innerText || "").split("\n").map((s) => s.trim()).filter(Boolean).pop() || "";
   }, name).catch(() => null);
   if (item && item.lands && still !== null && (known(still) || (zero(still) && !D.dry))) {
-    await page.click("[data-pf-topic]", { label: `topic ${name}` });
+    await page.click("[data-pf-topic]", { label: `topic ${name}`, timeout: 4000 }).catch(topicActionFailed);
     for (let i = 0; i < 12; i++) {
       await page.waitForTimeout(300);
       const names = await topicNames(page);
@@ -238,7 +238,7 @@ async function addTopic(page, name) {
 // `fit` while the post has fewer than 5, then `own`, then the rest of `fit` while there is room; room is counted from the
 // topics really on the post after each one.
 async function addTopics(page, fit, own) {
-  const res = { added: [], fresh: [], missed: [], theirs: 0, left: 0, stuck: "" };
+  const res = { fresh: [], theirs: 0, stuck: "" };
   const tried = ((await topicNames(page)) ?? []).map(bare);
   let have = tried.length;
   const tryOne = async (name, theirs) => {
@@ -246,13 +246,12 @@ async function addTopics(page, fit, own) {
     tried.push(name);
     const r = await addTopic(page, name);
     if (r === "ok") {
-      res.added.push(name);
       if (theirs) res.theirs++;
       have = (await topicNames(page))?.length ?? have + 1;
     } else if (r === "stuck") {
       res.stuck = name;
-    } else {
-      (r === "new" ? res.fresh : res.missed).push(name);
+    } else if (r === "new") {
+      res.fresh.push(name);
     }
   };
   for (const t of fit) {
@@ -262,7 +261,6 @@ async function addTopics(page, fit, own) {
   for (const t of own) {
     if (res.stuck) break;
     if (have < MAX_TOPICS) await tryOne(t, false);
-    else if (!tried.some((x) => same(x, t))) res.left++;
   }
   for (const t of fit) {
     if (have >= MAX_TOPICS || res.stuck) break;
@@ -272,13 +270,10 @@ async function addTopics(page, fit, own) {
 }
 
 function topicNote(t, total, pick) {
-  const tags = (list) => list.slice(0, 3).map((n) => "#" + n).join(" ") + (list.length > 3 ? " 等" : "");
   return [
     `话题 ${total} 个${t.theirs ? `（推荐的 ${t.theirs} 个）` : ""}`,
     pick.note,
-    t.fresh.length && `${tags(t.fresh)} 要新建，正式发时建`,
-    t.missed.length && `${tags(t.missed)} 没选上`,
-    t.left && `你的话题有 ${t.left} 个放不下`,
+    t.fresh.length && "有新话题，正式发时建",
   ].filter(Boolean).join("，");
 }
 
@@ -588,7 +583,6 @@ await page.waitForTimeout(500);
 await snap(page, "话题");
 // The text as it is to go out: checked again before 发布.
 const textSet = await plain(page);
-const extra = topicNote(topics, topicsNow.length, pick);
 const vis = await setVisibility(page, D.visibility);
 if (!vis.ok) {
   await page.screenshot({ path: D.shot }).catch(() => {});
@@ -655,16 +649,20 @@ const publishBoxes = press.n === 1 ? [{ x: press.x, y: press.y }] : new Array(pr
 const canPress = press.n === 1;
 const textNow = await plain(page);
 const restNow = await rest(page);
-const countNow = (await topicNames(page))?.length;
+const finalTopics = await topicNames(page);
+const skipped = skippedTopicNote(own, pick.topics, finalTopics ?? topicsNow);
+const extra = topicNote(topics, finalTopics?.length ?? 0, pick) + skipped;
 const titleNow = await page.evaluate(() => document.querySelector("input[placeholder*='标题']")?.value ?? null).catch(() => null);
 const wantTitle = String(D.title || "").replace(/\r\n?|\n/g, " ");
 // As given, or as the box cuts it: at 20 UTF-16 units (half an emoji dropped or kept), or at 20 characters as shown.
 const cut16 = wantTitle.slice(0, TITLE_MAX);
 const titles = [wantTitle, cut16, cut16.replace(/[\uD800-\uDBFF]$/, ""), [...wantTitle].slice(0, TITLE_MAX).join("")];
 const titleOk = typeof titleNow === "string" && titles.includes(titleNow);
-const why = topics.stuck ? `话题 #${topics.stuck} 没选上，也没删干净`
-  : textNow === null || textSet === null || squash(textNow) !== squash(textSet)
-    || !squash(textNow).startsWith(squash(bodyTyped)) || countNow !== topicsNow.length ? "正文在填完话题后被改动了"
+// A chip may vanish when the editor loses focus. Only a subset is safe, with all required text intact.
+const missingOnly = finalTopics && finalTopics.length < topicsNow.length && finalTopics.every(t => topicsNow.includes(t));
+const why = textNow === null || textSet === null || !finalTopics || !squash(textNow).startsWith(squash(bodyTyped))
+    || (!missingOnly && (squash(textNow) !== squash(textSet) || finalTopics.length !== topicsNow.length)) ? "正文在填完话题后被改动了"
+  : topics.stuck && finalTopics.some(t => !own.concat(pick.topics).some(name => same(t, name))) ? "描述里多出了别的话题"
   : restNow !== bodyRest ? "正文里多了话题以外的字"
   : !titleOk ? "标题和要填的不一样" : "";
 const textKept = !why && musicKept;
@@ -675,7 +673,7 @@ if (D.dry) {
   const button = canPress ? (lands ? (press.disabled ? "发布按钮找到了，但是灰的（可能还在上传）" : "发布按钮找到了，点击位置正落在按钮上")
     : "发布按钮找到了，但上面盖着别的东西") : `发布按钮找到 ${publishBoxes.length} 个`;
   await end({ state: textKept && canPress && lands && !press.disabled ? "done" : "failed",
-    detail: { topics: topicsNow, suggested: theirs, picked: pick, text: textNow, title: titleNow, typedAsGiven: bodyRest === squash(D.body) },
+    detail: { topics: finalTopics, suggested: theirs, picked: pick, text: textNow, title: titleNow, typedAsGiven: bodyRest === squash(D.body) },
     message: `试运行，没点发布：${textKept ? "" : `${why || "配乐不见了"}（正式发会停下），`}填好了${VIDEO ? "视频" : "图"}和文案${musicNote}${visNote}，${button}，${extra}` });
 }
 
@@ -697,7 +695,7 @@ if (press.n !== 1 || !press.lands || press.disabled) {
   await end({ state: "failed", message: "发布按钮被盖住或是灰的，没点；去 Mac 上看一眼再重发" });
 }
 await confirmTime();
-console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title: titleNow, body: D.body }));
+console.log("ONEFLOW_SUBMIT " + JSON.stringify({ at: Date.now(), title: titleNow, body: D.body, topicNote: skipped }));
 await page.click("[data-pf-publish]", { label: "publish post" });
 const said = new Set();
 const sayNow = () => page.evaluate(() => {

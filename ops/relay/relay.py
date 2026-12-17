@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import html as htmllib
 import importlib.util
+import ipaddress
 import json
 import sqlite3
 import tempfile
@@ -86,6 +87,27 @@ MAX_IPA = 300 * 1024 * 1024
 INSTALL_TTL = 24 * 3600
 INSTALL_MAX_DOWNLOADS = 5
 INSTALL_RE = re.compile(r"^[0-9a-f]{32}$")
+# A relay's month, for one open to anyone (the official relay): its hosting plan counts what goes in and out against a
+# monthly allowance and bills what goes out past it. Each account (one person's devices:
+# their 跨设备 space, or a 发布机 in none) may move this much a month, both ways. Past it nothing new goes up; posts
+# already handed in are still taken until DOWNLOAD_GRACE times it. Unset (every other relay), nothing is counted.
+ACCOUNT_MONTH = float(os.environ.get("PUBFLOW_ACCOUNT_MONTH_GB") or 0) * 1e9
+DOWNLOAD_GRACE = 1.2
+# The whole machine's month as traffic_guard.py counts it on the network card: past MACHINE_UPLOADS of it no account
+# sends anything new (the guard itself stops the web server at 98%).
+TRAFFIC_FILE = os.environ.get("PUBFLOW_TRAFFIC_FILE")
+MACHINE_UPLOADS = 0.9
+# Past the month a request carrying more than this counts as moving a file even on a route that moves none (a command, a
+# mutation, a heartbeat with avatars): a status, a claim or a small command is a few KB.
+SMALL_BODY = 64 * 1024
+# The official relay (open to anyone with the App): no install pages, and model_proxy.py counts a whole space as one
+# caller. Everywhere else unset.
+OFFICIAL = os.environ.get("PUBFLOW_OFFICIAL_RELAY") == "1"
+# Codes asked for (pairing, invitation) per source a minute. The tests raise it to reach the wrong-code lockout quickly.
+CLAIMS_PER_MINUTE = int(os.environ.get("PUBFLOW_CLAIMS_PER_MINUTE") or 5)
+# A 发布机's 「登录」 listeners at once (one per instance it runs, normally one).
+LOGIN_WAITS_PER_PUBLISHER = 2
+LOGIN_WAITS = {}
 INSTALL_PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>安装 PubFlow</title>
 <style>body{font:17px -apple-system,system-ui,sans-serif;background:#161412;color:#f2eee6;margin:0;min-height:100vh;
@@ -139,6 +161,89 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def source_key(ip):
+    """Who is asking, for counting: an IPv4 address, or an IPv6 address's /64 (one home or phone gets a whole one)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if a.version == 6 and a.ipv4_mapped:
+        return str(a.ipv4_mapped)
+    if a.version == 6:
+        return str(ipaddress.IPv6Network((int(a) >> 64 << 64, 64)))
+    return str(a)
+
+
+def this_month(t=None):
+    return (t or datetime.now(timezone.utc)).strftime("%Y-%m")
+
+
+class Usage:
+    """What each account moved through here this month (ACCOUNT_MONTH), kept in usage.json by the janitor."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.month, self.bytes, self.dirty = this_month(), {}, False
+
+    def path(self):
+        return os.path.join(DATA, "usage.json")
+
+    def load(self):
+        v = read_json(self.path(), {}) or {}
+        if v.get("month") == self.month and isinstance(v.get("bytes"), dict):
+            self.bytes = v["bytes"]
+
+    def _turn(self):
+        if this_month() != self.month:
+            self.month, self.bytes, self.dirty = this_month(), {}, True
+
+    def add(self, account, n):
+        with self.lock:
+            self._turn()
+            self.bytes[account] = self.bytes.get(account, 0) + n
+            self.dirty = True
+
+    def of(self, account):
+        with self.lock:
+            self._turn()
+            return self.bytes.get(account, 0)
+
+    def save(self):
+        with self.lock:
+            if not self.dirty:
+                return
+            v, self.dirty = {"month": self.month, "bytes": dict(self.bytes)}, False
+        write_json(self.path(), v)
+
+
+USAGE = Usage()
+space_hub = None  # space.py's SpaceHub, loaded at start (none when relay.py is imported by a test)
+
+
+class Counted:
+    """A connection's stream that counts the bytes through it (what an account moves, headers and all)."""
+
+    def __init__(self, f):
+        self.f, self.n = f, 0
+
+    def read(self, *a):
+        b = self.f.read(*a)
+        self.n += len(b)
+        return b
+
+    def readline(self, *a):
+        b = self.f.readline(*a)
+        self.n += len(b)
+        return b
+
+    def write(self, b):
+        self.n += len(b)
+        return self.f.write(b)
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+
 def certificate_pin(path):
     with open(path, "rb") as f:
         cert = re.search(b"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", f.read(), re.S)
@@ -161,7 +266,7 @@ CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 def code_commitment(head, pin):
     """The last 4 letters of a code made by a relay with a certificate: they bind the first 4 to that certificate, so
     the phone checks the certificate it reached against the code typed before sending any of it (docs/v2/NO-VPS.md;
-    Codex review 12-02: a code typed must never reach a 发布机 that only says it is the one found)."""
+    a code typed must never reach a 发布机 that only says it is the one found)."""
     n = int.from_bytes(hmac.new(head.encode(), b"oneflow-pair-code-v1:" + pin.encode(), hashlib.sha256).digest()[:8], "big")
     out = []
     for _ in range(4):
@@ -194,7 +299,7 @@ MAC_PLATFORMS = LEGACY_MAC_PLATFORMS + ("bili",)
 
 
 def clean_doing(value):
-    """What the 发布机 says it is doing (12-03): a step, whose job, dry or not. Anything else it sends is dropped."""
+    """What the 发布机 says it is doing: a step, whose job, dry or not. Anything else it sends is dropped."""
     if not isinstance(value, dict) or value.get("step") not in ("fetch", "run", "caption", "login"):
         return None
     out = {"step": value["step"]}
@@ -453,8 +558,9 @@ class Registry:
         # in RAM and participates in the same transaction as the durable state change.
         self.db.execute("PRAGMA temp_store=MEMORY")
         self.db.execute("CREATE TEMP TABLE delivery(id TEXT PRIMARY KEY, token TEXT NOT NULL)")
-        self.windows = {"claim": {}, "result": {}}
+        self.windows = {"claim": {}, "result": {}, "signin": {}}
         self.misses = {}
+        self.claims_per_minute = CLAIMS_PER_MINUTE
         with self.db:
             row = self.one("SELECT value FROM meta WHERE key='owner'")
             if row:
@@ -558,18 +664,27 @@ class Registry:
         window.append(t)
         return False
 
-    def claim(self, b, source):
-        t = time.monotonic()
+    def missed_too_often(self, source):
+        """30 wrong codes (pairing or invitation) from this source in the last 10 minutes."""
         misses = self.misses.get(source)
+        t = time.monotonic()
         while misses and t - misses[0] >= 600:
             misses.popleft()
-        if misses and len(misses) >= 30:
+        if misses is not None and not misses:
+            del self.misses[source]
+        return bool(misses) and len(misses) >= 30
+
+    def missed(self, source):
+        self.misses.setdefault(source, deque(maxlen=30)).append(time.monotonic())
+
+    def claim(self, b, source):
+        if self.missed_too_often(source):
             return 429, {"error": "rate limited"}
         code = b.get("code")
         key = code.replace("-", "").replace(" ", "").upper() if isinstance(code, str) else ""
         r = self.one("SELECT * FROM pairings WHERE code_hash=? AND state='waiting'", digest(key))
         if not r:
-            self.misses.setdefault(source, deque(maxlen=30)).append(t)
+            self.missed(source)
             return 404, {"error": "bad code"}
         name, model = phone_label(b)
         check = pairing_check(key, self.pin)
@@ -688,7 +803,7 @@ def cancel_job(fp, st):
 
 
 def request_cancel(fp, st, can):
-    """A job the Mac is already filling in (12-04, the owner: 发布时点不进去、取消不了): asked to stop. True when asked; False when
+    """A job the Mac is already filling in: asked to stop. True when asked; False when
     every platform that is left has already pressed 发布 (sent, or being checked), where nothing can be taken back. The Mac stops
     the one it is filling and gives back the ones it has not begun; a platform already sent keeps its result."""
     if not can or st.get("state") != "claimed" or st.get("verifySubmission"):
@@ -833,9 +948,68 @@ class Handler(BaseHTTPRequestHandler):
         # one short line per request, never headers or bodies
         print("%s %s" % (self.command, self.path.split("?")[0]), flush=True)
 
+    def setup(self):
+        super().setup()
+        self.rfile, self.wfile = Counted(self.rfile), Counted(self.wfile)
+
+    def handle_one_request(self):
+        # Whose request this is (`account`) is known once it is authenticated; what it moved is theirs.
+        self.account = None
+        self.body_from = None
+        before = self.rfile.n + self.wfile.n
+        try:
+            super().handle_one_request()
+            self.drain()
+        finally:
+            if ACCOUNT_MONTH and self.account:
+                USAGE.add(self.account, self.rfile.n + self.wfile.n - before)
+
+    def drain(self):
+        """A route that answered without reading its body left it on the connection, where it would be read as the next
+        request (a 501 behind Caddy and the Cloudflare tunnel, which keep connections open): a small one is read off,
+        a big one closes the connection."""
+        if self.body_from is None or self.close_connection:
+            return
+        n = self.headers.get("Content-Length") or "0"
+        left = int(n) - (self.rfile.n - self.body_from) if n.isdigit() else SMALL_BODY + 1
+        if left > SMALL_BODY:
+            self.close_connection = True
+        elif left > 0:
+            self.rfile.read(left)
+
+    def over(self, way):
+        """Refuse a request that moves files ("up" or "down") past the month, in words the App shows; True when
+        refused. Status, progress and other small requests are never refused."""
+        if not ACCOUNT_MONTH and not TRAFFIC_FILE:
+            return False
+        t = datetime.now(timezone.utc)
+        back = f"{t.month % 12 + 1} 月 1 日"
+        error = None
+        if way == "up" and TRAFFIC_FILE:
+            m = read_json(TRAFFIC_FILE, {}) or {}
+            if m.get("month") == this_month(t) and m.get("allowance") and m.get("used", 0) >= MACHINE_UPLOADS * m["allowance"]:
+                error, code = f"官方服务器这个月的流量快用完了，暂停收新的稿和跨设备传图，{back}恢复；已经交出去的稿照常发。", "machine_quota_exceeded"
+        if not error and ACCOUNT_MONTH and self.account:
+            if USAGE.of(self.account) >= ACCOUNT_MONTH * (1 if way == "up" else DOWNLOAD_GRACE):
+                gb = f"{ACCOUNT_MONTH / 1e9:g} GB"
+                error = (f"这个月经官方服务器传的文件已满 {gb}，新的稿和跨设备传图要等到 {back}；已经交出去的稿照常发。"
+                         if way == "up" else f"这个月经官方服务器传的文件已超过 {gb}，取文件暂停，{back}恢复。")
+                code = "quota_exceeded"
+        if not error:
+            return False
+        self.close_connection = True
+        reset = datetime(t.year + t.month // 12, t.month % 12 + 1, 1, tzinfo=timezone.utc).timestamp()
+        self.reply(429, {"error": error, "code": code, "resetAt": int(reset)})
+        return True
+
+    def big_body(self):
+        n = self.headers.get("Content-Length") or "0"
+        return not n.isdigit() or int(n) > SMALL_BODY
+
     def parse_request(self):
         if not super().parse_request():
             return False
+        self.body_from = self.rfile.n
         lan = isinstance(self, LanHandler)
         if self.path.startswith("/api/model/") or (lan and self.path.startswith("/model/")):
             # Some local publishers embed only relay.py. Their ordinary routes still work.
@@ -907,6 +1081,21 @@ class Handler(BaseHTTPRequestHandler):
             self.jobs = os.path.join(self.root, "jobs")
             self.caps = os.path.join(self.root, "captions")
             self.worker = os.path.join(self.root, "worker.json")
+            if space_hub:
+                with LOCK:
+                    space = space_hub.space_for_publisher_locked(pub)
+                    self.account, stopped = space_hub.space_state_locked(space) if space else (pub, False)
+                if stopped:  # admin.py disable: every key of the space stops at once
+                    if reply_on_failure:
+                        self.close_connection = True
+                        self.reply(403, dict(space_hub.DISABLED))
+                    return None
+            else:
+                self.account = pub
+            # A big body past the month is refused whatever the route (a 发布机's, which carries posts already handed
+            # in, at the later line).
+            if reply_on_failure and self.big_body() and self.over("down" if role == "worker" else "up"):
+                return None
             return role
         if not reply_on_failure:
             return None
@@ -917,7 +1106,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "forbidden"})
 
     def source_ip(self):
-        return self.headers.get("CF-Connecting-IP") or self.client_address[0]
+        # The web server in front writes this header over whatever the visitor sent (a Caddy in front:
+        # header_up CF-Connecting-IP {remote_host}; a Cloudflare tunnel: Cloudflare's own).
+        return source_key(self.headers.get("CF-Connecting-IP") or self.client_address[0])
 
     def body_in(self):
         """The request's body has been read; False when its time ran out first (only the entry on the network keeps
@@ -932,7 +1123,7 @@ class Handler(BaseHTTPRequestHandler):
             ip = self.source_ip()
             claiming = p == "pairings/claim"
             with LOCK:
-                limited = registry.limited("claim" if claiming else "result", ip, 5 if claiming else 120)
+                limited = registry.limited("claim" if claiming else "result", ip, registry.claims_per_minute if claiming else 120)
             if limited:
                 self.close_connection = True
                 return self.reply(429, {"error": "rate limited"})
@@ -1101,7 +1292,16 @@ class Handler(BaseHTTPRequestHandler):
             def active():
                 return next((s for s in sessions.values() if s["state"] in ACTIVE_LOGIN
                              and s["instance"] == instance and s["deadline"] > time.time()), None)
-            s = LOGIN_CHANGED.wait_for(active, 70)
+            if LOGIN_WAITS.get(self.pub, 0) >= LOGIN_WAITS_PER_PUBLISHER:
+                self.close_connection = True
+                return 429, {"error": "rate limited"}
+            LOGIN_WAITS[self.pub] = LOGIN_WAITS.get(self.pub, 0) + 1
+            try:
+                s = LOGIN_CHANGED.wait_for(active, 70)
+            finally:
+                LOGIN_WAITS[self.pub] -= 1
+                if not LOGIN_WAITS[self.pub]:
+                    del LOGIN_WAITS[self.pub]
             return (200, {k: s[k] for k in ("id", "platform", "account") if k in s}) if s else (204, None)
         if action == "start":
             w = read_json(self.worker, {})
@@ -1195,7 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
         return 200, {"ok": True}
 
     def use_account(self, b):
-        """在用 (12-04): which logged-in account posts a platform's photos and videos, kept here so every phone sees the
+        """在用: which logged-in account posts a platform's photos and videos, kept here so every phone sees the
         same. The 发布机 keeps every account logged in; a post names the one it goes out on."""
         platform, aid, kinds = b.get("platform"), b.get("account"), b.get("kinds", ["photo", "video"])
         if platform not in MAC_PLATFORMS or not valid_account(aid):
@@ -1360,7 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
             return space_hub.handle(self, sys.modules[__name__])
         if p == "health":
             return self.reply(200, {"ok": True})
-        if len(parts) in (2, 3) and parts[0] == "install" and INSTALL_RE.match(parts[1]):
+        if len(parts) in (2, 3) and parts[0] == "install" and INSTALL_RE.match(parts[1]) and not OFFICIAL:
             return self.install_get(parts[1], parts[2] if len(parts) == 3 else "")
         if p == "lan" and self.server.lan_url:
             if self.auth("worker"):
@@ -1450,7 +1650,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(*error)
             return self.reply(200, {"parts": [{"n": i, "bytes": sizes[i]} for i in sorted(sizes)]})
         if len(parts) == 4 and parts[0] == "jobs" and ID_RE.match(parts[1]) and parts[2] == "files" and (FILE_RE.match(parts[3]) or parts[3] in (VIDEO, COVER, MUSIC) or LIVE_RE.match(parts[3])):
-            if not self.auth("worker"):
+            if not self.auth("worker") or self.over("down"):
                 return
             with LOCK:
                 self.contact()
@@ -1484,13 +1684,13 @@ class Handler(BaseHTTPRequestHandler):
             return space_hub.handle(self, sys.modules[__name__])
         part_file = file_parts_route(parts, "parts", 6)
         if part_file and re.fullmatch(r"[0-9]{1,4}", parts[5]):
-            if self.auth("device"):
+            if self.auth("device") and not self.over("up"):
                 self.upload(parts[1], part_file, part=int(parts[5]))
             return
         if len(parts) == 4 and parts[0] == "jobs" and ID_RE.fullmatch(parts[1]) and parts[2] == "files":
             name = parts[3]
             if valid_upload_file(name):
-                if self.auth("device"):
+                if self.auth("device") and not self.over("up"):
                     self.upload(parts[1], name)
                 return
         return self.reply(404, {"error": "not found"})
@@ -1529,7 +1729,7 @@ class Handler(BaseHTTPRequestHandler):
             if m is None:
                 return self.reply(400, {"error": "bad manifest"})
             return self.submit(parts[1], m)
-        if p == "install":
+        if p == "install" and not OFFICIAL:
             if not self.auth("owner"):
                 return
             return self.install_put()
@@ -1679,12 +1879,15 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     length -= len(chunk)
+                    delay_ms = int(os.environ.get("PUBFLOW_TEST_TRANSFER_DELAY_MS", "0"))
+                    if delay_ms > 0 and "/space/transfers/" in self.path:
+                        time.sleep(delay_ms / 1000)
             except ConnectionError:
                 self.close_connection = True
 
     def upload_error(self, jid):
         """Caller holds LOCK. Job ids are each publisher's own: the same id under another publisher is another job, and
-        nothing here says whether one exists (Codex review 12-01)."""
+        nothing here says whether one exists."""
         if self.device_revoked():
             return 401, {"error": "revoked"}
         st = read_json(os.path.join(self.jobs, jid, "status.json"))
@@ -2088,7 +2291,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, {"ok": True, "state": state})
 
     def with_queue(self, jid, st, w):
-        """The job as its phone reads it, with where it stands in this 发布机's queue (12-04, the owner: 看它的排队队列在哪里):
+        """The job as its phone reads it, with where it stands in this 发布机's queue:
         `ahead`, how many jobs of any device will be done before it (never which; a phone shows only its own), while it has not
         started; `doing`, what the 发布机 is doing with it, once it has. Not kept: worked out at each read."""
         out = dict(st)
@@ -2166,7 +2369,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def needs(self, jid, st):
         """What a Mac must be able to do to take the job: as noted at submit, and read from its manifest too (a job
-        queued by a relay that noted nothing, Codex 11-29)."""
+        queued by a relay that noted nothing)."""
         need = set(st.get("needs") or [])
         m = read_json(os.path.join(self.jobs, jid, "manifest.json")) or {}
         if "bili" in (m.get("platforms") or {}):
@@ -2217,8 +2420,12 @@ class Handler(BaseHTTPRequestHandler):
                     if plat not in st.get("started", []):
                         return self.reply(409, {"error": "not started"})
                     st["verifySubmission"] = {k: sub[k] for k in ("at", "title", "body", "accountNumber", "accountName") if k in sub}
+                    # Keep the publisher's note through the later works-list check, even after a restart.
+                    note = str(sub.get("topicNote") or "")[:800]
+                    if note:
+                        st["verifySubmission"]["topicNote"] = note
                     st["state"] = "scheduled"
-                    st["platforms"][plat].update(state="scheduled", message="平台定时 · 到点后核实是否发出")
+                    st["platforms"][plat].update(state="scheduled", message="平台定时 · 到点后核实是否发出" + note)
                     write_json(fp, st)
                     return self.reply(200, {"ok": True})
                 if state not in ("running", "done", "failed", "needs_user", "queued"):
@@ -2257,7 +2464,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif scan_was:
                     remove_scan(self.jobs, jid, plat)
                 if b.get("message"):
-                    entry["message"] = str(b["message"])[:200]
+                    entry["message"] = str(b["message"])[:1024]
+                if state in ("done", "needs_user", "failed") and st.get("verifySubmission"):
+                    note = st["verifySubmission"].get("topicNote")
+                    if note:
+                        entry["message"] = entry.get("message", "")[:200] + note
                 if b.get("url"):
                     entry["url"] = str(b["url"])[:300]
                 if phase and state == "running":
@@ -2346,6 +2557,7 @@ def janitor():
         time.sleep(interval)
         t = time.time()
         try:
+            USAGE.save()
             with LOCK, registry.db:
                 registry.cleanup()
                 for pub in LOGIN_SESSIONS:
@@ -2585,7 +2797,7 @@ def bonjour_pid_file():
 def clear_old_advertisement(owner):
     """The dns-sd this relay left when it was killed outright still says it is here: stopped before saying it again.
     Only its own: recorded in its data folder, and only while that process is still a dns-sd saying _oneflow._tcp for
-    this relay's 发布机 (Codex re-check and final check 12-02: matching by port alone reached another relay's, and a
+    this relay's 发布机 (matching by port alone reached another relay's, and a
     process id can be reused)."""
     try:
         with open(bonjour_pid_file()) as f:
@@ -2666,17 +2878,17 @@ if __name__ == "__main__":
             if entry.name.startswith(".upload-") and entry.is_file():
                 os.unlink(entry.path)
     os.makedirs(INSTALL, exist_ok=True)
+    USAGE.load()
     threading.Thread(target=janitor, daemon=True).start()
     print("pubflow relay on 127.0.0.1:%d" % PORT, flush=True)
-    if lan is None:
-        srv.serve_forever()
-    else:
-        stopped = threading.Event()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda *_: stopped.set())
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    stopped = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stopped.set())
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if lan is not None:
         threading.Thread(target=lan.serve_forever, daemon=True).start()
-        if os.environ.get("PUBFLOW_RELAY_BONJOUR") == "1":
-            advertise(lan, stopped)
-        else:
-            stopped.wait()
+    if lan is not None and os.environ.get("PUBFLOW_RELAY_BONJOUR") == "1":
+        advertise(lan, stopped)
+    else:
+        stopped.wait()
+    USAGE.save()  # what was moved since the janitor last saved still counts after a restart

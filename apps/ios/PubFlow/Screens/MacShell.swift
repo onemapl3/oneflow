@@ -184,7 +184,7 @@ struct MacShell: View {
         case .online(let name, _, _): return ("在 \(name) 上\(pendingSuffix)", pending > 0 ? PF.mark : PF.ok)
         case .volumeUnmounted(let name, let volume): return ("\(name) 在线，存储卡「\(volume)」未插\(pendingSuffix)", PF.mark)
         case .offline(let name, _, _): return ("\(name) 离线\(pending > 0 ? pendingSuffix : "，只读")", pending > 0 ? PF.mark : Color.secondary)
-        case .serverUnreachable: return ("连不上自建服务器\(pendingSuffix)", pending > 0 ? PF.mark : Color.red)
+        case .serverUnreachable: return (Way.after("连不上") + pendingSuffix, pending > 0 ? PF.mark : Color.red)
         }
     }
 
@@ -197,7 +197,7 @@ private struct WindowTitle: UIViewRepresentable {
 
     func updateUIView(_ v: Probe, context: Context) {
         v.title = title
-        v.apply()
+        DispatchQueue.main.async { [weak v] in v?.apply() }
     }
 
     final class Probe: UIView {

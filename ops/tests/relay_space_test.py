@@ -410,6 +410,17 @@ def main():
         got = take_one("cancel_command")
         assert got.get("commandId") == "cmd_test0001", got
 
+        # A route that answers without reading its body (here GET health) must not leave it on a kept-open connection:
+        # behind Caddy and the Cloudflare tunnel the next request on it came back 501.
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        for i in range(3):
+            c.request("GET", "/api/health", body=b"x" * 20 if i == 0 else None)
+            r = c.getresponse()
+            r.read()
+            assert r.status == 200, (i, r.status)
+        c.close()
+
         print(f"PASS relay_space_test (rendezvous preview latency: {elapsed_ms:.1f} ms, fast mutate timeout: {mut_elapsed:.2f}s)")
     finally:
         if proc:

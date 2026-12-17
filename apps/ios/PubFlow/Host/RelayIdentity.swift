@@ -55,6 +55,27 @@ struct RelayIdentity: Codable {
     }
 }
 
+extension RelayIdentity {
+    private static let spaceAccount = "relay.identity.space"
+
+    /// This device as a 发布机 opened in its space on the official relay (`POST space/publishers`): kept with the
+    /// device's other keys (`PublisherKeychain`: the Keychain, on the Mac a file only this user reads), so the App put back
+    /// is the same 发布机.
+    @MainActor
+    static func spaceOpened() -> RelayIdentity? {
+        PublisherKeychain.token(spaceAccount).flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)) }
+    }
+
+    @MainActor @discardableResult
+    static func keepSpaceOpened(_ id: RelayIdentity) -> Bool {
+        guard let data = try? JSONEncoder().encode(id) else { return false }
+        return PublisherKeychain.set(String(decoding: data, as: UTF8.self), for: spaceAccount)
+    }
+
+    @MainActor
+    static func forgetSpaceOpened() { PublisherKeychain.remove(spaceAccount) }
+}
+
 struct RelayKeychain {
     let service: String
     let account: String

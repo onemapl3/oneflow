@@ -827,7 +827,7 @@ final class FakePhone: HTTPTransport, @unchecked Sendable {
         var keys = keys
         // The keys come in bursts (Poki types word-sized ones): what is after the # counts.
         if Self.slowKeys, !slowCut, f == "body", page == .xhsPost, topicsFromButton || topicRows != nil, !keys.contains("\u{8}"),
-           let hash = body.lastIndex(of: "#") {
+           let hash = body.lastIndex(of: "#"), (String(body[body.index(after: hash)...]) + keys).hasPrefix("哈希勒") {
             let room = 3 - body[body.index(after: hash)...].count
             if room >= 0, keys.count > room {
                 log.append("the runner gave up on the keys after 3 characters of the name")
@@ -850,6 +850,13 @@ final class FakePhone: HTTPTransport, @unchecked Sendable {
         log.append("typed \(keys.count) characters into \(f)")
         guard f == "body", page == .xhsPost, topicsFromButton || topicRows != nil, let hash = body.lastIndex(of: "#") else { return }
         let typed = String(body[body.index(after: hash)...])
+        // A rejected author tag and an unavailable recommendation only have similar, unrelated matches.
+        if ProcessInfo.processInfo.arguments.contains("-pfMissingTopics"), ["山野旅行", "小镇"].contains(typed) {
+            topicsFromButton = false
+            topicNames = [typed + "攻略"]
+            topicRows = topicNames
+            return
+        }
         if topicNames.contains(typed) || hashFromButton && Self.suggested.contains(where: { $0.0 == typed }) {
             body = String(body[..<hash]) + "#" + typed + "[话题]# " + typed.prefix(2)
             topicRows = nil; topicsFromButton = false; topicNames = []; keysHidden = true; hashFromButton = false

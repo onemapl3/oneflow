@@ -60,7 +60,11 @@ enum AgentBrowser {
                 "LANG": "zh_CN.UTF-8",
                 "AGENT_BROWSER_SESSION": name,
                 "AGENT_BROWSER_PROFILE": AgentBrowser.profileDir(profile).path,
-                "AGENT_BROWSER_ARGS": "--disable-blink-features=AutomationControlled",
+                // Chrome's start-up clone of its own program (hard links into the temp folder) was checked against
+                // OneFlow, the app that started it, which may not change apps: macOS said 「已阻止 "OneFlow" 修改 Mac 上的
+                // App」 at every post. Chrome keeps only the last --disable-features, so agent-browser's
+                // own (Translate, nothing a hidden browser shows) gives way to this one; a comma here would split it.
+                "AGENT_BROWSER_ARGS": "--disable-blink-features=AutomationControlled,--disable-features=MacAppCodeSignClone",
                 "AGENT_BROWSER_USER_AGENT": AgentBrowser.userAgent,
                 // A browser nobody used for 20 minutes goes away by itself.
                 "AGENT_BROWSER_IDLE_TIMEOUT_MS": "1200000",
@@ -120,6 +124,16 @@ enum AgentBrowser {
 
     static func open(_ session: Session, _ url: String, timeout: TimeInterval = 45) async throws {
         _ = try await json(session, ["open", url], timeout: timeout)
+        if !session.headed { await front(session) }
+    }
+
+    /// Makes the hidden browser's page the shown one. Its page can count as not shown (document.visibilityState
+    /// "hidden"): it then never finishes a slide-in, and 小红书's 草稿箱 stayed outside the window. Choosing the tab
+    /// again shows it. Not for a window the person uses: that would come to the front.
+    private static func front(_ session: Session) async {
+        guard let list = (try? await json(session, ["tab", "list"], timeout: 15)) as? [String: Any],
+              let id = (list["tabs"] as? [[String: Any]])?.first(where: { $0["active"] as? Bool == true })?["tabId"] as? String else { return }
+        _ = await run(session, ["tab", id], timeout: 15)
     }
 
     static func url(_ session: Session) async -> String? {
@@ -142,6 +156,24 @@ enum AgentBrowser {
         let r = CGRect(x: rect.minX * scale, y: rect.minY * scale, width: rect.width * scale, height: rect.height * scale).integral
         guard let part = image.cropping(to: r), let png = UIImage(cgImage: part).pngData() else { throw BrowserFailure("没截到二维码") }
         return png
+    }
+
+    /// Asks `check` every `every` seconds for up to `seconds` (the fixed steps' waits).
+    @MainActor static func poll(_ seconds: Double, every: Double = 1, _ check: () async -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        repeat {
+            if await check() { return true }
+            try? await Task.sleep(for: .seconds(every))
+        } while Date() < end
+        return false
+    }
+
+    /// Runs a fixed step's page script with `args` (put in for `__ARGS__`); the scripts answer JSON text.
+    @MainActor static func js(_ s: Session, _ script: String, _ args: [String: Any] = [:]) async -> [String: Any]? {
+        guard let data = try? JSONSerialization.data(withJSONObject: args), let json = String(data: data, encoding: .utf8),
+              let r = try? await eval(s, script.replacingOccurrences(of: "__ARGS__", with: json)) else { return nil }
+        if let t = r as? String { return (try? JSONSerialization.jsonObject(with: Data(t.utf8))) as? [String: Any] }
+        return r as? [String: Any]
     }
 
     /// Ends the account's browser (the profile stays, with its login). Also lets go of a window left from a login.

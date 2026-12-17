@@ -46,6 +46,8 @@ final class Router: ObservableObject {
     @Published var postsOpen = 0
     /// What turned out to need the person while the app was away, as a count for the corner mark (not a toast over the page).
     @Published var publishNews = 0
+    /// The first time OneFlow opens, in a build with the official relay: 通过 Apple 登录 or 跳过 (`Welcome`).
+    @Published var welcome = false
     @Published var routeGuide = false
     /// Opened from a post a 发布机 did not come for: the reasons, shown at the top of the guide (cleared when it closes).
     var guideNote: RouteGuideNote?
@@ -53,8 +55,10 @@ final class Router: ObservableObject {
     var guidePending = false
     /// A project just made of one video: its page opens 用这个视频发 for it, once.
     var offerVideo: String?
+    #if PUBFLOW_TESTING
     /// Test package only: the post whose 试运行 starts by itself once its page and sheet are up (`rehearse(_:in:)`).
     var rehearsal: UUID?
+    #endif
     /// The Mac's menu bar (文件 → 导入…, 导出…): what was asked, for the page in front to do (`MenuAsk`).
     @Published var menuAsk: MenuAsk?
 
@@ -70,8 +74,9 @@ final class Router: ObservableObject {
     /// Adding a device to the user's Cross-Device Space via invite QR (`oneflow://space?c=...&r=...`).
     @Published var spaceInviteURL: URL?
 
+    #if PUBFLOW_TESTING
     func rehearse(_ url: URL, in store: Store) -> Bool {
-        guard Build.testing, url.scheme == "oneflow", url.host == "rehearse",
+        guard url.scheme == "oneflow", url.host == "rehearse",
               let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let platform = query.first(where: { $0.name == "platform" })?.value.flatMap(Platform.init(rawValue:)) else { return false }
         let title = query.first { $0.name == "title" }?.value
@@ -94,6 +99,7 @@ final class Router: ObservableObject {
         }
         return true
     }
+    #endif
 
     /// The Mac's QR code read by the system camera (`oneflow://pair?c=…`): 设置 → 发布机 with the code filled in. It pairs
     /// only once 配对 is pressed.
@@ -192,7 +198,6 @@ struct PubFlowApp: App {
                     FrameMeter.start()
                     AppRecorder.start()
                     HangMeter.start()
-                    Task { await CloudProbe.run() }
                     #endif
                 }
                 .task(id: scenePhase == .active && (!store.activeRecords.isEmpty || !store.unsettledRecords.isEmpty)) {
@@ -260,7 +265,10 @@ struct RootView: View {
             }
             .overlay(alignment: .bottom) { ToastView() }
             .sheet(item: $router.pairing) { PairingSheet(start: $0) }
-            .sheet(isPresented: $router.routeGuide) { RouteGuideView() }
+            .sheet(isPresented: $router.routeGuide) {
+                if OfficialRelay.offered { TransportSheet().environmentObject(router) } else { RouteGuideView() }
+            }
+            .welcomePage(isPresented: $router.welcome)
             // The first 发布机 paired with nothing chosen for when it is not on the same Wi-Fi network (`CloudSync` sees it
             // paired while the pairing page is open): the guide, once that page is closed, never over it.
             .onChange(of: router.pairing == nil) { _, closed in
@@ -269,10 +277,12 @@ struct RootView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { router.routeGuide = true }
             }
             .onOpenURL { url in
+                #if PUBFLOW_TESTING
+                if router.rehearse(url, in: store) { return }
+                #endif
                 // A folder or pictures opened with OneFlow (dragged onto its icon, 打开方式): added where they are.
                 if url.isFileURL {
                     FileImport.add([url], to: FileImport.target(router), store: store, router: router, toaster: toaster)
-                } else if router.rehearse(url, in: store) {
                 } else if url.scheme?.lowercased() == "oneflow", url.host?.lowercased() == "space" {
                     router.tab = .settings
                     router.spaceInviteURL = url
@@ -285,6 +295,8 @@ struct RootView: View {
                 FileImport.add(files, to: FileImport.target(router), store: store, router: router, toaster: toaster)
             })
             .task {
+                // First, before anything that waits on the network.
+                if Welcome.due { router.welcome = true }
                 let scratch = ProcessInfo.processInfo.arguments.contains("-pfScratchStore")
                 #if targetEnvironment(macCatalyst)
                 MacWindow.sizeWhenActive()

@@ -13,7 +13,9 @@ final class CloudSync: ObservableObject {
 
     /// What the person chose for when the 发布机 is not on the same Wi-Fi network. Nil until they choose: iCloud is theirs,
     /// and only used when they say so. Set with `choose`.
-    @Published private(set) var route: OffNetworkRoute?
+    @Published private(set) var route: OffNetworkRoute? {
+        didSet { Way.officialChosen = route == .official }
+    }
 
     /// iCloud is the way chosen: this phone sends through it.
     var enabled: Bool { route == .icloud }
@@ -30,36 +32,56 @@ final class CloudSync: ObservableObject {
 
     func setServer(_ linked: Bool?) { if serverLinked != linked { serverLinked = linked } }
 
-    func listeningLine(server: String) -> String {
-        let cloud: String
+    func listeningLine(server: String) -> String { cloudLine + " · " + server }
+
+    /// The iCloud half of it: all of it on a Mac 发布机 with no server (`MacWorker.cloudOnly`).
+    var cloudLine: String {
         switch account {
-        case .available?: cloud = "iCloud 可用"
-        case .noAccount?: cloud = "iCloud 未登录"
-        case .restricted?: cloud = "iCloud 受限制"
-        case .unavailable?: cloud = "iCloud 暂时连不上"
-        case nil: cloud = "正在检查 iCloud"
+        case .available?: return "iCloud 可用"
+        case .noAccount?: return "iCloud 未登录"
+        case .restricted?: return "iCloud 受限制"
+        case .unavailable?: return "iCloud 暂时连不上"
+        case nil: return "正在检查 iCloud"
         }
-        return cloud + " · " + server
     }
     var effective: OffNetworkRoute? {
         if let route { return route }
         let book = PublisherBook.shared
-        if book.saved.publishers.contains(where: \.isServer) { return .server }
+        if book.saved.publishers.contains(where: { $0.isServer && !OfficialRelay.isOfficial($0.relay) }) { return .server }
+        if book.saved.publishers.contains(where: \.isServer) { return .official }
         if book.saved.publishers.isEmpty, book.saved.legacyDone != true, Relay.builtIn != nil { return .server }
         return nil
     }
 
+    /// The way was not the person's choice but what 跳过 on the first page gives (`skipSignIn`): a server of their own paired
+    /// after it takes over, as it did when nothing was chosen.
+    private(set) var byDefault = UserDefaults.standard.bool(forKey: CloudSync.byDefaultKey)
+    private static let byDefaultKey = "CloudSync.byDefault"
+
+    /// 跳过 on the first page: iCloud 同步, which has nothing to set up; a server of one's own needs one, which a
+    /// stranger rarely has.
+    func skipSignIn() {
+        choose(.icloud)
+        byDefault = true
+        if remembers { UserDefaults.standard.set(true, forKey: Self.byDefaultKey) }
+    }
+
+    private var remembers: Bool {
+        #if DEBUG
+        !DemoSeed.enabled
+        #else
+        true
+        #endif
+    }
+
     /// The person chose (设置, or the guide). The way a 发布机 is reached is asked again, and the way chosen looked at.
     func choose(_ next: OffNetworkRoute?) {
+        byDefault = false
+        if remembers { UserDefaults.standard.removeObject(forKey: Self.byDefaultKey) }
         guard next != route else { return }
         let was = enabled
         route = next
-        #if DEBUG
-        let remember = !DemoSeed.enabled
-        #else
-        let remember = true
-        #endif
-        if remember { UserDefaults.standard.set(next?.rawValue, forKey: Self.routeKey) }
+        if remembers { UserDefaults.standard.set(next?.rawValue, forKey: Self.routeKey) }
         // Only the phone's sending changes: a 发布机 goes on listening on iCloud whatever is chosen here.
         if usesICloud { Task { await start() } } else if was { stop() }
         Machine.shared.reset()
@@ -84,7 +106,7 @@ final class CloudSync: ObservableObject {
     init() {
         var chosen = UserDefaults.standard.string(forKey: Self.routeKey).flatMap(OffNetworkRoute.init(rawValue:))
         #if DEBUG
-        // Debug builds are set from the launch line (a simulator test): `-pfOffRoute icloud|server|none` (demo runs start with
+        // Debug builds are set from the launch line (a simulator test): `-pfOffRoute official|icloud|server|none` (demo runs start with
         // nothing chosen), `-pfCloudSync` for iCloud.
         let args = ProcessInfo.processInfo.arguments
         if DemoSeed.enabled { chosen = nil }
@@ -92,6 +114,7 @@ final class CloudSync: ObservableObject {
         if args.contains("-pfCloudSync") { chosen = .icloud }
         #endif
         route = chosen
+        Way.officialChosen = chosen == .official
         // Another 发布机 chosen, or paired: the bridge follows. A 发布机 paired through the pairing page while nothing is chosen
         // for when it is not on the same Wi-Fi network: the guide comes once that page is closed (`RootView`), never over it
         // and never for one a test or iCloud put in the list.
@@ -100,8 +123,14 @@ final class CloudSync: ObservableObject {
             let grew = saved.publishers.count > count
             count = saved.publishers.count
             Task { @MainActor in
-                self?.applyBridge()
-                if grew, self?.route == nil, let router = AppObjects.router, router.pairing != nil { router.guidePending = true }
+                guard let self else { return }
+                self.applyBridge()
+                guard grew, let router = AppObjects.router, router.pairing != nil else { return }
+                if self.route == nil { router.guidePending = true }
+                // iCloud only because 跳过 gave it: a server of their own, its code just scanned, is the way now.
+                else if self.byDefault, saved.publishers.contains(where: { $0.isServer && !OfficialRelay.isOfficial($0.relay) }) {
+                    self.choose(.server)
+                }
             }
         }
     }
@@ -163,6 +192,16 @@ final class CloudSync: ObservableObject {
         }
         #endif
         guard Dev.isMac else { return }
+        #if targetEnvironment(macCatalyst)
+        // OneFlow on this Mac is the 发布机 and has no server (no publisher token here): it takes its jobs out of iCloud
+        // itself (`MacCloudSink`), whichever 发布机 this Mac sends to.
+        if MacWorker.shared.cloudOnly {
+            if sinkKind == "mac", listening, bridgeFor == MacCloudSink.bridge { return }
+            bridgeFor = MacCloudSink.bridge
+            serve(kind: "mac") { MacCloudSink.shared }
+            return
+        }
+        #endif
         guard let p = PublisherBook.shared.current, !p.cloudOnly, Self.publishesHere(p), let relay = Relay.paired(p) else {
             if sinkKind == "mac", listening { stopServing() }
             bridgeFor = nil

@@ -34,7 +34,7 @@ allowed_blobs = {
 public_hosts = set("""
 apple.com apache.org fsf.org gnu.org github.com githubusercontent.com gitlab.com w3.org
 qq.com weixin.qq.com xiaohongshu.com bilibili.com douyin.com x.com openai.com
-ns.adobe.com ns.google.com creativecommons.org example.com example.invalid example.test
+ns.adobe.com ns.google.com creativecommons.org example.com example.invalid example.test cloudflare.com
 relay.invalid relay.test lan.local poki-relay.you.workers.dev
 """.split())
 special_ips = set("127.0.0.1 0.0.0.0 10.7.0.1 10.7.0.2 255.255.255.255 158.0.0.0".split())
@@ -87,7 +87,8 @@ def inspect(path, data):
         if not any(host == suffix or host.endswith("." + suffix) for suffix in public_hosts):
             issues.add((path, "unreviewed URL host"))
     for address in re.findall(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", text):
-        if address not in special_ips and not (test and address in test_ips):
+        documentation = address.startswith(("192.0.2.", "198.51.100.", "203.0.113."))  # RFC 5737
+        if address not in special_ips and not documentation and not (test and address in test_ips):
             issues.add((path, "unreviewed IPv4"))
     for value in re.findall(rb"[a-zA-Z0-9+/_-]{80,}={0,2}", data):
         if digest(value) not in allowed_blobs:

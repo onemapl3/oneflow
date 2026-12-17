@@ -235,7 +235,7 @@ async function addTopic(page, name) {
     }
     start = await toEnd(page);
     if (start === null) return "missing";
-    await page.keyboard.type(typed, { delay: 50 });
+    await page.keyboard.type(typed, { delay: 50 }).catch(topicActionFailed);
     for (let i = 0; i < 4 && !landed; i++) {
       await page.waitForTimeout(300);
       landed = await page.evaluate(({ start, typed }) => {
@@ -276,7 +276,7 @@ async function addTopic(page, name) {
     return n(first) === n(want) ? second : null;
   }, { want: name, x: item.x, y: item.y }).catch(() => null);
   if (item && item.lands && typeof still === "string" && (/浏览/.test(still) || (still === "新建话题" && !D.dry))) {
-    await page.mouse.click(item.x, item.y, { label: `topic ${name}` });
+    await page.mouse.click(item.x, item.y, { label: `topic ${name}` }).catch(topicActionFailed);
     for (let i = 0; i < 12; i++) {
       await page.waitForTimeout(300);
       // What the click brought on: this topic, and nothing else.
@@ -439,38 +439,31 @@ const joinable = (a) => !(VIDEO ? /播客|直播/ : /视频|短片|电影|播客
 const choose = (theirs, acts) => fitAsk({ title: D.title, body: D.body, tags: D.tags, place: D.place }, theirs, acts.filter(joinable));
 
 const THEIRS_FIRST = 5;
-async function addTopics(page, fit, own) {
-  const res = { added: [], fresh: [], missed: [], theirs: 0, left: 0, stuck: "" };
-  const onNote = (await topicNames(page)).map(bare);
-  const triedTheirs = [];
-  let have = onNote.length;
-  const tryOne = async (name, theirs) => {
-    if (res.stuck || onNote.some((t) => same(t, name)) || (theirs && triedTheirs.some((t) => same(t, name)))) return;
-    if (theirs) triedTheirs.push(name);
-    const r = await addTopic(page, name);
-    res.missed = res.missed.filter((t) => !same(t, name));
-    res.fresh = res.fresh.filter((t) => !same(t, name));
-    if (r === "ok") {
-      onNote.push(name);
-      res.added.push(name);
-      if (theirs) res.theirs++;
-      have = (await topicNames(page)).length;
-    } else if (r === "stuck") {
-      // Nothing more is typed: the note does not go out.
-      res.stuck = name;
-    } else {
-      (r === "new" ? res.fresh : res.missed).push(name);
+async function addTopics(page, fit, own, bodyRest) {
+  const onNote = await topicNames(page);
+  const tried = new Set(onNote.map(fitBare));
+  const fresh = [];
+  const added = [];
+  for (const name of [...fit, ...own]) {
+    if (fit.includes(name) && !own.includes(name) && onNote.length + added.length >= THEIRS_FIRST) continue;
+    if (onNote.length + added.length >= MAX_TOPICS) break;
+    if (tried.has(fitBare(name))) continue;
+    tried.add(fitBare(name));
+    const snapshot = await page.evaluate(() => document.querySelector(".tiptap.ProseMirror")?.editor?.getJSON()).catch(() => null);
+    if (!snapshot) continue;
+    const result = await addTopic(page, name);
+    if (result === "ok") added.push(name);
+    if (result === "new") fresh.push(name);
+    if (result === "stuck" || (result !== "ok" && await rest(page) !== bodyRest)) {
+      // The candidate changed under the click. Restore only this post's editor to just before this attempt.
+      const restored = await page.evaluate(previous => {
+        const editor = document.querySelector(".tiptap.ProseMirror")?.editor;
+        return editor?.commands.setContent(previous) && JSON.stringify(editor.getJSON()) === JSON.stringify(previous);
+      }, snapshot).catch(() => false);
+      if (!restored) break;
     }
-  };
-  for (const t of fit) {
-    if (have >= Math.min(THEIRS_FIRST, MAX_TOPICS)) break;
-    await tryOne(t, true);
   }
-  for (const t of own) {
-    if (have < MAX_TOPICS) await tryOne(t, false);
-    else if (!onNote.some((x) => same(x, t))) res.left++;
-  }
-  return res;
+  return { expected: [...onNote, ...added], fresh };
 }
 
 // Nothing went on the topic line: the empty lines made for it are taken out again, and only those (the text had `keep`
@@ -486,26 +479,11 @@ const trimTail = (page, keep) => page.evaluate((keep) => {
   }
 }, keep).catch(() => {});
 
-function topicNote(t, names, pick, activity, room = 200) {
-  // Three names at most between the two lists.
-  const fresh = t.fresh.slice(0, 3);
-  const missed = t.missed.slice(0, 3 - fresh.length);
-  const tags = (list, all) => list.map((n) => "#" + n).join(" ") + (all.length > list.length ? " 等" : "");
-  const rest = [
-    t.fresh.length && (fresh.length ? `${tags(fresh, t.fresh)} 要新建，正式发时建` : `${t.fresh.length} 个话题要新建`),
-    t.missed.length && (missed.length ? `${tags(missed, t.missed)} 没选上` : `${t.missed.length} 个话题没选上`),
-    t.left && `你的话题有 ${t.left} 个放不下`,
-  ].filter(Boolean);
-  const head = [activity?.ok && `活动「${activity.name}」`,
-    activity && !activity.ok && !activity.wrong && `活动没关联上（${activity.why}）`, pick.note].filter(Boolean);
-  const said = (n) => {
-    const shown = names.slice(0, n).map((x) => "#" + x).join(" ");
-    const topics = !names.length ? "没有话题" : `话题 ${shown}${n < names.length ? ` 等 ${names.length} 个` : ""}`;
-    return [...head, topics, ...rest].join("，");
-  };
-  let n = names.length;
-  while (n > 1 && said(n).length > room) n--;
-  return said(n);
+function topicNote(names, pick, activity, fresh) {
+  const shown = names.map(name => "#" + name).join(" ");
+  return [activity?.ok && "活动「" + activity.name + "」",
+    activity && !activity.ok && !activity.wrong && "活动没关联上（" + activity.why + "）", pick.note,
+    shown ? "话题 " + shown : "没有话题", fresh.length && "有新话题，正式发时建"].filter(Boolean).join("，");
 }
 
 async function setPlace(page, place) {
@@ -982,7 +960,7 @@ for (let i = 0; i < 6 && activity?.ok && actTopics === 0; i++) {
 const activityText = actTopics === null ? "关联活动后读不出正文里的话题"
   : activity?.ok ? (actTopics <= 1 ? "" : `关联活动后正文里有 ${actTopics} 个话题`)
   : actTopics ? `没关联上活动，正文里却多了 ${actTopics} 个话题` : "";
-const topics = await addTopics(page, pick.topics, own);
+const topics = await addTopics(page, pick.topics, own, bodyRest);
 const topicsNow = await topicNames(page);
 if (!topicsNow.length) await trimTail(page, keep);
 await page.waitForTimeout(800);
@@ -998,10 +976,8 @@ const textOf = () => page.evaluate(() => {
 }).catch(() => null);
 const textSet = await textOf();
 const place = D.place ? await setPlace(page, D.place) : null;
-// What went on the note besides the text, for the message the phone shows (the relay keeps 200 characters).
-// The topics are said last and cut to what is left once the rest of the longest message (a dry run's) is counted.
+// What went on the note besides the text, for the message the phone shows.
 const placed = placeNote(place);
-const extra = [placed, topicNote(topics, topicsNow, pick, activity, 200 - 80 - (placed ? placed.length + 1 : 0))].filter(Boolean).join("，");
 const vis = await setVisibility(page, D.visibility);
 if (!vis.ok) {
   await page.screenshot({ path: D.shot }).catch(() => {});
@@ -1049,15 +1025,23 @@ const textNow = await textOf();
 const restNow = await rest(page);
 const dialogStill = dialogLeft && (await dismissCollectionDialog(page)) === "open";
 const topicsEnd = await countTopics();
+const finalTopics = await topicNames(page);
+const skipped = skippedTopicNote(own, pick.topics, finalTopics);
+const extra = [placed, topicNote(finalTopics, pick, activity, topics.fresh)].filter(Boolean).join("，") + skipped;
+const expected = topics.expected.map(fitBare);
+const unexpected = finalTopics.some(name => {
+  const i = expected.indexOf(fitBare(name));
+  if (i < 0) return true;
+  expected.splice(i, 1);
+  return false;
+});
 const why = dialogStill ? "「创建合集」对话框关不掉"
   : activity?.wrong ? activity.why
   : activityText ? activityText
-  // Before the count: a topic picked by mistake also puts the count off, and this says which one.
-  : topics.stuck ? `点话题 #${topics.stuck} 时选上了别的话题，撤不掉`
-  : topicsEnd === null || topicsEnd !== (actTopics || 0) + topics.added.length
-    ? `正文里的话题数对不上（${topicsEnd ?? "读不出"}，应为 ${(actTopics || 0) + topics.added.length}）`
+  : topicsEnd !== finalTopics.length || unexpected ? "未能确认正文里的话题，或多出了别的话题"
   : place?.wrong ? place.why
-  : textSet === null || textNow !== textSet ? "正文在填完话题后被改动了"
+  : textSet === null || textNow === null || (textNow !== textSet &&
+    (finalTopics.length >= topicsNow.length || textNow.split("\u0001")[1] !== textSet.split("\u0001")[1])) ? "正文在填完话题后被改动了"
   : restNow !== bodyRest ? "正文里多了话题以外的字" : "";
 const textKept = !why;
 if (!D.dry) {
@@ -1072,10 +1056,9 @@ if (D.dry) {
   const button = pressNow.length !== 1 ? `发布按钮找到 ${pressNow.length} 个`
     : landsNow ? "发布按钮找到了，点击位置正落在按钮上" : "发布按钮找到了，但上面盖着别的东西或页面还在动";
   const what = VIDEO ? "视频传完了" : `${filled.count} 张图都传完了`;
-  // detail is for whoever runs the test (the phone reads state and message only; the relay keeps 200 characters of it,
-  // so 没点发布 and what would stop a real run come first).
+  // The phone reads state and message only.
   const shown = await page.evaluate(() => document.querySelector(".tiptap.ProseMirror")?.innerText || "").catch(() => "");
-  const detail = { topics: topicsNow, suggested: theirs, picked: pick, activities: acts.map((a) => a.name), text: shown,
+  const detail = { topics: finalTopics, suggested: theirs, picked: pick, activities: acts.map((a) => a.name), text: shown,
     typedAsGiven: bodyRest === squash(D.body) };
   out({ state: textKept && landsNow ? "done" : "failed", detail,
     message: `试运行，没点发布：${textKept ? "" : `${why}（正式发会停下），`}${what}${visNote}，${button}${extra ? "，" + extra : ""}` });
@@ -1105,7 +1088,7 @@ if (!landsNow) {
 await confirmTime();
 // The list rounds to minutes and note details round to seconds. Keep the platform's
 // creation receipt so even a note created in the very second of the click can be identified.
-const submission = { at: Date.now(), title: titleIn };
+const submission = { at: Date.now(), title: titleIn, topicNote: skipped };
 console.log("ONEFLOW_SUBMIT " + JSON.stringify(submission));
 await page.mouse.click(pressNow[0].x, pressNow[0].y, { label: "publish note" });
 const ok = await page.waitForFunction(

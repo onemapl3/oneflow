@@ -264,7 +264,7 @@ struct ViewerView: View {
         .background { Color.clear.folderChooser(isPresented: $exporting) { folder in saveCurrent(store.project(pid), folder: folder) } }
         // 文件 → 导出到文件夹… (⇧⌘E): this photo (the grid under the viewer leaves it to it).
         .onChange(of: router.menuAsk) { _, ask in
-            if ask?.what == .export, !isRemote, editing == nil, posting == nil { saveCurrent(store.project(pid)) }
+            if ask?.what == .export, editing == nil, posting == nil { saveCurrent(store.project(pid)) }
         }
         // A second panel on a view of its own: two file panels on one view, only one answers.
         .background { Color.clear.folderChooser(isPresented: $choosingDownloadFolder) { folder in downloadCurrent(folder: folder) } }
@@ -610,13 +610,13 @@ struct ViewerView: View {
             exporting = true
             return
         }
-        if !it.isEdited, folder == nil {
+        if !it.isEdited, folder == nil, p?.isRemote != true {
             toaster.show("此照片未编辑，原图已在系统相册中")
             return
         }
         saving = true
         Task {
-            let out = await AlbumSaver.save([it], styles: nil, store: store, library: library, folder: folder)
+            let out = await AlbumSaver.save([it], styles: nil, store: store, library: library, folder: folder, project: p)
             saving = false
             toaster.show(folder.map { AlbumSaver.message(out, folder: $0) } ?? AlbumSaver.message(out))
         }
@@ -742,20 +742,24 @@ struct ClipPlayer: View {
     @EnvironmentObject private var library: PhotoLibrary
     @State private var player: AVPlayer?
     @State private var failed = false
+    @State private var videoRatio: CGFloat?
 
     var body: some View {
         Color.clear
-            .aspectRatio(item.ratio, contentMode: .fit)
+            .aspectRatio(videoRatio ?? item.ratio, contentMode: .fit)
             .overlay {
                 ZStack {
-                    ItemThumb(item: item, side: 1200)
                     if let player {
                         VideoPlayer(player: player)
-                    } else if failed {
+                    } else {
+                        ItemThumb(item: item, side: 1200)
+                            .accessibilityHidden(true)
+                    }
+                    if failed {
                         Label(RemoteMediaRegistry.shared.isRemote(item.id) ? "视频预览加载失败（源设备可能离线）" : "视频读不出来：可能尚未从 iCloud 下载",
                               systemImage: "exclamationmark.triangle")
                             .font(.footnote).padding(10).glassBackground(in: .capsule)
-                    } else if waits == nil {
+                    } else if player == nil && waits == nil {
                         ProgressView()
                     }
                 }
@@ -783,7 +787,16 @@ struct ClipPlayer: View {
                     failed = true
                     return
                 }
+                if item.w <= 0 || item.h <= 0,
+                   let track = try? await pi.asset.loadTracks(withMediaType: .video).first,
+                   let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                    let display = size.applying(transform)
+                    if display.width != 0, display.height != 0 {
+                        videoRatio = abs(display.width / display.height)
+                    }
+                }
                 guard !Task.isCancelled else { return }
+                failed = false
                 player = AVPlayer(playerItem: pi)
                 player?.isMuted = SimQuiet.muteOutput
             }

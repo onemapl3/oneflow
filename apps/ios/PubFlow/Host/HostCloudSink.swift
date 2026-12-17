@@ -35,6 +35,7 @@ extension PublisherHost {
         if (try? queue.status(job.id)) != nil { return .duplicate }
         do {
             guard let body = (try JSONSerialization.jsonObject(with: job.manifest)) as? HostJSON else { return .refused("发布稿的内容不完整") }
+            if let refusal = PublisherManifest.refusal(for: body["dry"]) { return .refused(refusal.message) }
             for f in job.files {
                 let size = (try? FileManager.default.attributesOfItem(atPath: f.url.path)[.size] as? Int) ?? 0
                 let movie = f.name.hasSuffix(".mov") || f.name == AlbumMusic.fileName

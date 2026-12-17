@@ -154,7 +154,7 @@ enum OriginStatus: Equatable, Sendable {
         case let .offline(name, _, isMobile):
             return isMobile ? "要在\(name)上打开 OneFlow 才能操作" : "要等\(name)在线"
         case .serverUnreachable:
-            return "连不上自建服务器"
+            return Way.after("连不上")
         }
     }
 
@@ -172,7 +172,7 @@ enum OriginStatus: Equatable, Sendable {
             if let lastSeen { return "\(name) 离线 · \(Self.agoText(lastSeen))" }
             return "\(name) 离线"
         case let .serverUnreachable(name):
-            return "在 \(name) 上 · 连不上自建服务器"
+            return "在 \(name) 上 · " + Way.after("连不上")
         }
     }
 
@@ -182,7 +182,7 @@ enum OriginStatus: Equatable, Sendable {
         case .local:
             return ""
         case let .online(name, way, _):
-            let route = way == .lan ? "同一 Wi-Fi" : "经自建服务器"
+            let route = way == .lan ? "同一 Wi-Fi" : Way.after("经")
             return "在 \(name) 上 · 在线 · \(route)"
         case let .volumeUnmounted(name, vol):
             return "\(name) 在线，但存储卡「\(vol)」未插"
@@ -191,7 +191,7 @@ enum OriginStatus: Equatable, Sendable {
             let ago = lastSeen.map { "（最后在线 \(Self.agoText($0))）" } ?? ""
             return "\(name) 离线\(ago) · 上线后可改、下、发"
         case .serverUnreachable:
-            return "连不上自建服务器 · 仅可查看已缓存内容"
+            return Way.after("连不上") + " · 仅可查看已缓存内容"
         }
     }
 
@@ -208,7 +208,7 @@ enum OriginStatus: Equatable, Sendable {
 struct ActiveTransferInfo: Equatable, Identifiable, Sendable {
     let id: String
     let originName: String
-    let way: Way
+    var way: Way
     let kind: Kind
     var doneCount: Int
     var totalCount: Int

@@ -1098,7 +1098,7 @@ struct KeyHold: UIViewRepresentable {
     /// Esc as 取消: the editor's Esc shortcut never fired (presented full screen on Catalyst, Esc reaches the view with
     /// the keyboard as a plain key press), so this view takes it.
     var onEscape: (() -> Void)?
-    /// ↩ as 完成, for the same reason: the shortcut alone was lost now and then (1 in ~4 long runs on the Mini).
+    /// ↩ as 完成, for the same reason: the shortcut alone was lost now and then (1 in ~4 long runs).
     var onReturn: (() -> Void)?
     let onChange: (Bool) -> Void
 

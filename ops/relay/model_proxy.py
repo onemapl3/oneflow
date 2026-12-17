@@ -26,6 +26,9 @@ ERRORS = {401: "unauthorized", 404: "not found", 413: "too large", 429: "rate li
           502: "upstream unreachable", 503: "model route off", 504: "upstream timeout"}
 MAX_REPLY = 2 * 1024**2
 BLOCK = 32768
+# The official relay (relay.py OFFICIAL): the limits per caller below count a whole space as one caller (a space may
+# have up to 50 devices).
+OFFICIAL = os.environ.get("PUBFLOW_OFFICIAL_RELAY") == "1"
 
 
 class Rejected(Exception):
@@ -429,7 +432,11 @@ def handle(handler, data_dir, *, lan):
             raise Rejected(404)
         if not handler.auth("device", "worker", reply_on_failure=False):
             deny_identity(handler.source_ip())
-        identity = handler.device or handler.pub
+        # Counted against the space's month like a download (its posts already handed in still get their topics).
+        if handler.over("down"):
+            reply.status = 429
+            return
+        identity = (OFFICIAL and handler.account) or handler.device or handler.pub
         with admission(identity, route[0]):
             body = read_body(handler, route[2], start + 25)
             headers = forward_headers(handler.headers, route[0])

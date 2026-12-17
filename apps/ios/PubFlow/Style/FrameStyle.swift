@@ -1326,6 +1326,13 @@ extension Post {
         return s
     }
 
+    func applyingArticleStyle(_ collection: PCollection?) -> Post {
+        guard let article else { return self }
+        var styled = self
+        styled.style = article.framed == true ? frameStyle(collection) : nil
+        return styled
+    }
+
     /// The post's style; a post without one sends the photos as they are.
     var styleNow: FrameStyle { style ?? .preset(.none) }
 

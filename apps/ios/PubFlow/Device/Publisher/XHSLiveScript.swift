@@ -10,9 +10,7 @@ struct XHSLiveScript {
     static let titleLimit = 20
     let s: ScriptSession
 
-    /// `live`: which of the post's photos, in posting order, are Live. Returns what became of the publish button: seen and
-    /// left alone, or (only when `posting` and the session `mayPost`) tapped once and the post seen to go.
-    func run(job: PublisherJob, count: Int, saved: [String], live: [Bool], privately: Bool, posting: Bool = false) async throws -> PostOutcome {
+    func run(job: PublisherJob, count: Int, saved: [String], live: [Bool], privately: Bool) async throws -> PostOutcome {
         try s.say("正在打开小红书")
         try await openPicker()
         OwnNote.opened(String(job.manifest.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.titleLimit)))
@@ -24,8 +22,8 @@ struct XHSLiveScript {
         if let song, let first = items.first {
             try s.say("正在进入编辑页")
             try await nextToEditor()
-            await keep("编辑页", dry: job.manifest.dry)
-            try await XHSAlbumMusic(s: s, dry: job.manifest.dry).put(song.url, album: song.album, still: first.still)
+            await keep("编辑页")
+            try await XHSAlbumMusic(s: s).put(song.url, album: song.album, still: first.still)
         }
         try s.say("正在进入填写页")
         try await nextToPostPage()
@@ -33,10 +31,10 @@ struct XHSLiveScript {
             // A 音乐图集's post page has one cover and 「Select Cover」; 9 photos in a row there would be an ordinary 图文.
             if !XHSAlbumMusic.onAlbumPostPage(s.screen) { try await Task.sleep(for: .seconds(1.5)); try await s.look("看填写页是不是音乐图集") }
             guard XHSAlbumMusic.onAlbumPostPage(s.screen) else {
-                await keep("填写页不是音乐图集", dry: job.manifest.dry)
+                await keep("填写页不是音乐图集")
                 throw PublishFailure(reason: "小红书的填写页不是音乐图集（没有「Select Cover」），没有发成普通图文")
             }
-            await keep("填写页-音乐图集", dry: job.manifest.dry)
+            await keep("填写页-音乐图集")
         }
         // Before the text: the line is under the keyboard afterwards.
         let place = job.manifest.place.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,20 +51,22 @@ struct XHSLiveScript {
         try await fill(job.manifest)
         try s.say("正在核对发布按钮")
         let button = try await findPostButton(privately: privately)
-        if posting {
-            try s.say("正在点「\(button.label)」")
-            try await s.post(button, "点「\(button.label)」")
-            try await confirmPosted()
-            OwnNote.closed()
-            return .posted(button.label)
+        #if PUBFLOW_TESTING
+        if !s.mayPost {
+            if let picture = await s.shot("发布前留图（给查试运行的人看）") {
+                try? picture.write(to: s.record.folder.appendingPathComponent("发布前.png"), options: .atomic)
+            }
+            s.record.write("ready", "已核对「\(button.label)」，准备取消")
+            try s.say("已填好，正在退出")
+            try await leave()
+            return .stoppedBefore(button.label)
         }
-        if let picture = await s.shot("发布前留图（给查试运行的人看）") {
-            try? picture.write(to: s.record.folder.appendingPathComponent("发布前.png"), options: .atomic)
-        }
-        s.record.write("ready", "已核对「\(button.label)」，准备取消")
-        try s.say("已填好，正在退出")
-        try await leave()
-        return .stoppedBefore(button.label)
+        #endif
+        try s.say("正在点「\(button.label)」")
+        try await s.post(button, "点「\(button.label)」")
+        try await confirmPosted()
+        OwnNote.closed()
+        return .posted(button.label)
     }
 
     /// After the publish button: the post page has to go and stay gone on a second read, 小红书 still in front, and no
@@ -427,10 +427,12 @@ struct XHSLiveScript {
         guard inEditor(s.screen) else { throw PublishFailure(reason: "小红书没有进入编辑页") }
     }
 
-    func keep(_ step: String, dry: Bool) async {
-        guard dry, let picture = await s.shot("试运行留图：\(step)") else { return }
+    func keep(_ step: String) async {
+        #if PUBFLOW_TESTING
+        guard s.dryRun, let picture = await s.shot("试运行留图：\(step)") else { return }
         s.shots += 1
         s.record.keep(picture, String(format: "%02d-", s.shots) + step + ".png")
+        #endif
     }
 
     /// Next (picker) → editor → Next → the page with the title and body fields.
@@ -694,24 +696,26 @@ struct XHSLiveScript {
 
     private func fill(_ m: PublisherManifest) async throws {
         let title = String(m.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.titleLimit))
-        let body = Self.bodyText(m)
+        let body = m.body.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty {
             try await put(title, what: "标题", find: ScreenLabels.xhsTitleField, other: ScreenLabels.xhsBodyField, otherWant: nil)
         }
         if !body.isEmpty {
             try await put(body, what: "正文", find: ScreenLabels.xhsBodyField, other: ScreenLabels.xhsTitleField, otherWant: title.isEmpty ? nil : title)
         }
-        let suggest = !body.isEmpty && m.platforms[Platform.xhs.rawValue]?.suggest != false
-        if !body.isEmpty, !m.tags.isEmpty || suggest {
-            try await leaveBody("点标题收起话题联想")
-        }
-        if suggest {
-            try s.say("正在挑推荐话题")
-            _ = try await XHSTopics(s: s).add(m, body: ScreenLabels.xhsBodyField) {
+        try await addTopics(m)
+    }
+
+    /// Both routes finish the required text first. A missing topic must never look like a missing part of the body.
+    func addTopics(_ m: PublisherManifest) async throws {
+        if !m.tags.isEmpty || !m.body.isEmpty && m.platforms["xhs"]?.suggest != false {
+            try s.say("正在添加话题")
+            try await s.look("找话题按钮")
+            if XHSTopics.topicButton(s.screen) == nil { try await leaveBody("点标题收起话题联想") }
+            try await XHSTopics(s: s).add(m, body: ScreenLabels.xhsBodyField) {
                 try await leaveBody("点标题，让「话题」按钮出来")
             }
         }
-        // The keyboard covers the publish button: close it with its Done.
         try await closeKeyboard()
     }
 
@@ -846,24 +850,8 @@ struct XHSLiveScript {
         return want.hasPrefix(have) || have == want
     }
 
-    /// The same, or the text with topics after it that the post did not have (小红书's suggestions, `XHSTopics`).
-    static func holdsWithTopics(_ e: ScreenElement, _ text: String) -> Bool {
-        if holds(e, text) { return true }
-        let want = text.filter { !$0.isWhitespace && !$0.isNewline }
-        let have = fieldText(e)
-        return have.hasPrefix(want) && have.dropFirst(want.count).hasPrefix("#")
-    }
-
-    /// The body, then the tags as #tag text.
-    static func bodyText(_ m: PublisherManifest) -> String {
-        let body = m.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tags = m.tags.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#＃ ")) }.filter { !$0.isEmpty }.map { "#" + $0 }
-        guard !tags.isEmpty else { return body }
-        return body.isEmpty ? tags.joined(separator: " ") : body + "\n" + tags.joined(separator: " ")
-    }
-
     /// The publish button (tapped only by `ScriptSession.post`); 谁可以看 read again once the keyboard is gone.
-    private func findPostButton(privately: Bool) async throws -> ScreenElement {
+    func findPostButton(privately: Bool) async throws -> ScreenElement {
         var r = try await s.look("找「发布」按钮")
         if r.first(ScreenLabels.xhsPost, roles: ["Button"]) == nil, r.has(ScreenLabels.keyboardDone, roles: ["Button"]) {
             try await closeKeyboard()

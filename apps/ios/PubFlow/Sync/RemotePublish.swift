@@ -208,21 +208,13 @@ enum RemotePublishClient {
             }
         }
 
-        let place = await PublishRun.sentPlace(p, post, library: library)
-        let isDry: Bool = {
-            if ProcessInfo.processInfo.environment["PUBFLOW_DRY_RUN"] == "1" { return true }
-            #if DEBUG
-            if DemoSeed.enabled && UserDefaults.standard.bool(forKey: "pfDry") { return true }
-            #endif
-            return false
-        }()
         // The post's 带平台推荐话题 (named for 小红书 when it was 小红书's alone; 抖音 reads it too).
         let suggestXHS = post.suggestTopics != false && ModelConsent.current.allowed
         let recipe = RemotePublishRecipe(
             post: post,
             collection: c,
             draftBGM: p.draft(of: post.id)?.bgm,
-            place: place,
+            place: p.draft(of: post.id)?.placeForPublishing(on: pl),
             signature: store.settings.signature,
             quality: store.settings.quality,
             videoSendQuality: store.settings.sendQuality,
@@ -248,7 +240,6 @@ enum RemotePublishClient {
                 projectID: pid.uuidString,
                 jobID: record.id,
                 targetPublisher: targetPubID,
-                dry: isDry,
                 schedule: scheduleISO,
                 recipe: recipe
             )
@@ -364,7 +355,6 @@ final class RemotePublishExecutor {
               let recipe = try? JSONDecoder().decode(RemotePublishRecipe.self, from: recipeData) else {
             return
         }
-        let dry = (payload["dry"] as? Bool) ?? false
         let schedule = payload["schedule"] as? String
         let selfName = SpaceSync.shared.selfDeviceName
 
@@ -377,6 +367,10 @@ final class RemotePublishExecutor {
             return cancel
         }
 
+        if let refusal = PublisherManifest.refusal(for: payload["dry"]) {
+            _ = await report("failed", refusal.message, 0, error: refusal.message)
+            return
+        }
         if await report("rendering", "\(selfName) 正在准备原片…", 0.02) { return }
 
         guard let store = AppObjects.store, let library = AppObjects.library,
@@ -406,7 +400,7 @@ final class RemotePublishExecutor {
             await client.deleteAsset(sha256: sha)
         }
 
-        let post = recipe.post
+        let post = recipe.post.applyingArticleStyle(recipe.collection)
         let pl = post.platform
         let plKey = pl.rawValue
         let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-rpub-\(jid)", isDirectory: true)
@@ -424,9 +418,11 @@ final class RemotePublishExecutor {
             "images": [String](),
             "confirm": true,
         ]
-        if dry || ProcessInfo.processInfo.environment["PUBFLOW_DRY_RUN"] == "1" {
+        #if PUBFLOW_TESTING
+        if payload["dry"] as? Bool == true || PublisherManifest.requestedDryRun {
             manifest["dry"] = true
         }
+        #endif
         if let place = recipe.place, !place.isEmpty { manifest["place"] = place }
         if let schedule { manifest["schedule"] = schedule }
 
@@ -468,15 +464,13 @@ final class RemotePublishExecutor {
                 attachments.append(("video.mp4", mp4))
                 manifest["platforms"] = [plKey: ["mode": "video", "video": "video.mp4"]]
             } else if post.isArticle, pl != .xhs, let art = post.article {
-                var styled = post
-                if art.framed == true { styled.style = post.frameStyle(recipe.collection) }
                 let photos = Array(art.photos.compactMap { project.item($0) }.filter { !$0.isVideo }.prefix(35))
                 var names: [String: String] = [:]
                 for (i, it) in photos.enumerated() {
                     if await report("rendering", "\(selfName) 正在用原片出图 (\(i + 1)/\(photos.count))", Double(i) / Double(max(1, photos.count))) { return }
                     let name = String(format: "%02d.jpg", i + 1)
                     let dst = workDir.appendingPathComponent(name)
-                    let ok = await Self.renderLocalPhoto(item: it, index: i, post: styled, signature: recipe.signature, full: true, library: library, to: dst)
+                    let ok = await Self.renderLocalPhoto(item: it, index: i, post: post, signature: recipe.signature, full: true, library: library, to: dst)
                     guard ok else { throw SpaceClient.SpaceError.http(500, "第 \(i + 1) 张原片出图失败") }
                     names[it.id] = name
                     attachments.append((name, dst))

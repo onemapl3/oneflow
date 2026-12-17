@@ -59,6 +59,15 @@ struct Draft: Codable, Identifiable, Hashable {
     var photoMarkLooks: [String: MarkLook]?
     var photoMarkPlaces: [String: MarkPlacement]?
     var place: String?
+    var selectedPlace: String? {
+        guard let name = place?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name
+    }
+
+    func placeForPublishing(on platform: Platform) -> String? {
+        platform == .xhs || platform == .mo ? selectedPlace : nil
+    }
+
     var clip: String?
     /// The cover the video goes out with: a photo in the library, picked on the 发布稿 (上传封面). Nil: each platform's
     /// default, the video's first frame.
@@ -150,7 +159,7 @@ struct Draft: Codable, Identifiable, Hashable {
         p.clip = clip
         p.article = article
         if let a = article, t.platform == .xhs {
-            p.caption = Caption(note: caption.note, title: a.title, body: String(a.words.prefix(Self.xhsWords)))
+            p.caption = Caption(note: caption.note, title: a.title, body: a.words)
         }
         p.cover = isVideo ? cover : nil
         p.videoEdit = clip == nil ? videoEdit : nil
@@ -158,9 +167,6 @@ struct Draft: Codable, Identifiable, Hashable {
         p.created = t.created
         return p
     }
-
-    /// Characters of a 小红书 note's body.
-    static let xhsWords = 1000
 
     /// The look with a platform's 比例 on it.
     static func style(_ look: FrameStyle?, canvas: CanvasSpec.Kind?) -> FrameStyle? {

@@ -7,11 +7,17 @@ import UIKit
 /// toolset for every platform: nothing here knows a page's buttons). The run always only fills; for a real post the
 /// app itself presses the final button the model stopped before, once, and only that one.
 enum WebPublish {
+    /// How long the model may take to fill one post: under the relay's RUN_LIMIT (25 minutes of silence), so the Mac says
+    /// why itself instead of the phone hearing 「Mac 发到一半没了回音」.
+    static let modelLimit: TimeInterval = 20 * 60
+    private enum Halt { case none, cancelled, late }
+
     struct Result {
         var state: String           // done, needs_user, failed; submitted (clicked, to be checked: `verify`), awaiting_schedule
         var message: String
         var submitted: [String: Any]? = nil
         var cancelled = false
+        var topicNote = ""
         /// The work's own link, read back from the platform's works list (`verify`).
         var url: String? = nil
     }
@@ -43,9 +49,10 @@ enum WebPublish {
             mode = spec["mode"] as? String == "video" ? "video" : article != nil ? "article" : "images"
             let t = ((m["title"] as? String) ?? (m["collection"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let biliVideo = platform == .bili && spec["mode"] as? String == "video"
-            title = biliVideo ? t : String(t.prefix(platform == .xhs ? 20 : 30))
-            body = biliVideo ? (m["body"] as? String ?? "") : String((m["body"] as? String ?? "").prefix(900))
-            tags = ((m["tags"] as? [String]) ?? []).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) }.filter { !$0.isEmpty }.prefix(10).map { $0 }
+            title = biliVideo || platform == .x ? t : String(t.prefix(platform == .xhs ? 20 : 30))
+            body = m["body"] as? String ?? ""
+            let requested = ((m["tags"] as? [String]) ?? []).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) }.filter { !$0.isEmpty }
+            tags = platform == .xhs && mode == "images" ? requested : Array(requested.prefix(10))
             place = String((m["place"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
             let names = m["images"] as? [String] ?? []
             let count = spec["count"] as? Int ?? names.count
@@ -92,6 +99,10 @@ enum WebPublish {
                     pressing: @escaping @MainActor () async -> Void = {},
                     scan: @escaping @MainActor (Data?) async -> Void = { _ in }) async -> Result {
         let site = post.platform
+        if let platform = Platform(rawValue: site.rawValue),
+           let why = BodyCount(platform: platform, title: post.title, body: post.body, article: post.mode == "article")?.warning {
+            return Result(state: "failed", message: why)
+        }
         if let missing = AgentBrowser.missing { return Result(state: "failed", message: missing) }
         if post.mode == "video", ![.xhs, .dy, .sph, .bili, .x].contains(site) { return Result(state: "failed", message: "这个平台还不能发视频") }
         if post.mode != "video", site == .sph { return Result(state: "failed", message: "视频号只发视频，这条稿是图") }
@@ -117,8 +128,28 @@ enum WebPublish {
                                         scan: scan)
         }
 
+        if site == .xhs, post.mode == "images" {
+            // The 发布机's own 发布方式 (设置 → 模型): the relay passes on only the fields it knows, so a job cannot pick it.
+            if PhoneAgent.fixedStepsChosen {
+                return await runXhsFixed(post, account: account, dir: dir, live: live, stop: stop, progress: progress, pressing: pressing)
+            }
+        }
+
+        var xhsDraftsBefore: [String]?
+        #if PUBFLOW_TESTING
+        if site == .xhs, post.mode == "images", !live {
+            let folder = dir.appending(path: "xhs-steps", directoryHint: .isDirectory)
+            let tool = BrowserTool(session: account.session, fillOnly: true, folder: folder, files: post.files)
+            do { xhsDraftsBefore = try await XhsWeb.draftKeys(account.session, tool: tool) }
+            catch { return Result(state: "failed", message: "无法读取原有草稿，不能安全试运行：\(error.localizedDescription)") }
+        }
+        #endif
+
+        // 由模型操作 picked: a model that cannot get through says so and the post is not sent; it is not quietly
+        // finished by the fixed steps instead.
         let brain: AgentBrain
-        do { brain = try await MacBrain.brain() } catch { return Result(state: "failed", message: error.localizedDescription) }
+        do { brain = try await MacBrain.brain() }
+        catch { return Result(state: "failed", message: "模型不可用，没发：" + String(error.localizedDescription.prefix(120))) }
 
         let steps = dir.appending(path: "\(site.rawValue)-steps", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: steps, withIntermediateDirectories: true)
@@ -126,14 +157,222 @@ enum WebPublish {
         let spec = AgentToolSpec(name: BrowserTool.name, description: BrowserTool.description, schema: BrowserTool.schema) { json in
             let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
             let args = (o?["args"] as? [Any])?.map { "\($0)" } ?? []
-            let r = await tool.perform(args)
-            return AgentAnswer(text: r.text, jpeg: r.jpeg, isError: r.isError)
+            let r = await Self.performFill(args, post: post, tool: tool, live: live)
+            #if PUBFLOW_TESTING
+            if site == .xhs, !live {
+                try? await AgentBrowser.screenshot(account.session, to: steps.appending(path: String(format: "auto-%03d.png", tool.calls)))
+            }
+            #endif
+            return r
         }
         var texts: [String] = []
         let loop = AgentLoop(brain: brain, tools: [spec]) { step in
             progress(Self.say(step))
         }
         progress("正在填\(site.name)")
+        // A model still filling after `modelLimit` is stopped and says so, before the relay gives the job up as gone quiet.
+        let began = Date()
+        let watcher = Task { () -> Halt in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                if await stop() { await MainActor.run { loop.stop() }; return .cancelled }
+                if Date().timeIntervalSince(began) > Self.modelLimit { await MainActor.run { loop.stop() }; return .late }
+            }
+            return .none
+        }
+        let outcome = await loop.run(task(post, live: live), instructions: instructions, maxTurns: post.mode == "video" ? 90 : 70) { text in
+            texts.append(text)
+        }
+        watcher.cancel()
+        let halt = await watcher.value
+        let log = tool.log.joined(separator: "\n")
+        try? log.write(to: steps.appending(path: "log.txt"), atomically: true, encoding: .utf8)
+        try? texts.joined(separator: "\n\n").write(to: steps.appending(path: "model.txt"), atomically: true, encoding: .utf8)
+        let shot = dir.appending(path: "\(site.rawValue).png")
+        try? await AgentBrowser.screenshot(account.session, to: shot)
+
+        if halt == .cancelled, xhsDraftsBefore == nil {
+            await AgentBrowser.close(account.session)
+            return Result(state: "failed", message: "已撤回，平台上可能留有草稿，请到草稿箱看看", cancelled: true)
+        }
+        var final: [String: Any]?
+        var failure: String?
+        switch outcome {
+        case .failed(let why): failure = "模型出错，没发：" + String(why.prefix(120))
+        case .overTurns: failure = "模型步数用完了还没填好，没发"
+        case .stopped: failure = halt == .late ? "模型 \(Int(Self.modelLimit / 60)) 分钟还没填好，没发" : "模型中途停下，没填好，没发"
+        case .done:
+            final = texts.reversed().lazy.compactMap(Self.lastJSON).first
+            if final == nil {
+                failure = "模型没有回报填写结果，没发"
+            } else if final?["ok"] as? Bool != true {
+                failure = "模型没填好，没发：" + String(((final?["why"] as? String) ?? "").prefix(120))
+            } else if site == .xhs, post.mode == "images", let problem = await XhsWeb.verifyFilled(post, session: account.session) {
+                failure = "模型说填好了，但核对没过，没发：" + problem
+            }
+        }
+        var topicNote = ""
+        if site == .xhs, post.mode == "images" {
+            let topics = await XhsWeb.checkTopics(post, recommended: tool.attemptedRecommendations, session: account.session)
+            topicNote = topics.note
+            if let problem = topics.problem { failure = problem + "，已停止发布" }
+        } else if post.mode != "article", let filled = final?["filled"] as? [String: Any] {
+            topicNote = XhsTopicRules.modelNote(requested: post.tags, filled: filled)
+        }
+        #if PUBFLOW_TESTING
+        // A 试运行 of a 小红书 图文 by the model leaves nothing behind, filled or not: its drafts are removed by the same
+        // fixed steps the fixed route uses, against the drafts that were there before.
+        var tidied: String?
+        if let baseline = xhsDraftsBefore {
+            var n = 0
+            let cleaned = await XhsWeb.cleanup(post.title, baseline: baseline, session: account.session, tool: tool, folder: steps,
+                                               nextShot: { name in
+                n += 1
+                try await AgentBrowser.screenshot(account.session, to: steps.appending(path: String(format: "cleanup-%02d-%@.png", n, name)))
+            })
+            await AgentBrowser.close(account.session)
+            if halt == .cancelled { return Result(state: "failed", message: cleaned ? "已撤回，草稿已清理" : "已撤回，无法确认清除草稿", cancelled: true) }
+            tidied = cleaned ? "没有留下草稿。" : "这单测试草稿无法确认清除。"
+        }
+        #endif
+        if let failure {
+            #if PUBFLOW_TESTING
+            if let tidied { return Result(state: "failed", message: failure + "；" + tidied) }
+            #endif
+            return Result(state: "failed", message: failure)
+        }
+        guard let final else { return Result(state: "failed", message: "模型没有回报填写结果，没发") }
+        let filled = summary(final["filled"])
+        let button = (final["stopped_before"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        #if PUBFLOW_TESTING
+        if !live {
+            let when = post.nativeSchedule.map { "，已填平台定时 · " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+            let said = String("试运行\(when)，由模型填到「\(button.isEmpty ? "发布" : button)」前。\(filled)".prefix(150))
+            let end = said.hasSuffix("。") ? "" : "。"
+            let topicSentence = topicNote.isEmpty ? "" : topicNote + "。"
+            if let tidied { return Result(state: tidied.hasPrefix("没有") ? "done" : "failed", message: said + end + topicSentence + tidied) }
+            // The screenshot of the filled page is taken: now the page is left and nothing of this post kept.
+            let tidy = await tidyUp(post, account: account, dir: dir, brain: brain, progress: progress)
+            return Result(state: "done", message: said + end + topicSentence + tidy)
+        }
+        #endif
+        // The real post: the final button the model stopped before, pressed by the app once.
+        guard !button.isEmpty, let ref = await finalButton(account.session, named: button) else {
+            return Result(state: "needs_user", message: "填好了，但没找到「\(button)」按钮，没发。请到平台确认")
+        }
+        progress("正在点「\(button)」")
+        let topicSuffix = topicNote.isEmpty ? "" : "；" + topicNote
+        let submitted: [String: Any] = ["at": Date().timeIntervalSince1970 * 1000, "title": post.title,
+                                        "body": String(post.body.prefix(200)), "button": button, "topicNote": topicSuffix,
+                                        "accountNumber": who.number as Any, "accountName": who.name as Any]
+        await pressing()
+        let r = await AgentBrowser.run(account.session, ["click", "@" + ref], timeout: 30)
+        try? await Task.sleep(for: .seconds(6))
+        try? await AgentBrowser.screenshot(account.session, to: dir.appending(path: "\(site.rawValue)-after.png"))
+        if !r.ok { return Result(state: "needs_user", message: "点「\(button)」时出错，请到平台确认这条稿是否发出", submitted: submitted) }
+        if post.nativeSchedule != nil { return Result(state: "awaiting_schedule", message: "已填平台定时并提交" + topicSuffix, submitted: submitted) }
+        let aside = filled.range(of: #"投稿页另有.*没动"#, options: .regularExpression).map { "（\(filled[$0])）" } ?? ""
+        return Result(state: "submitted", message: "已点「\(button)」" + aside, submitted: submitted, topicNote: topicSuffix)
+    }
+
+    /// Only the XHS image editor offers this command. The model supplies the name, never a selector.
+    @MainActor
+    private static func performFill(_ args: [String], post: Post, tool: BrowserTool, live: Bool) async -> AgentAnswer {
+        if args.first == "pick-topic", post.platform == .xhs, post.mode == "images" {
+            guard args.count == 2, !TopicPick.bare(args[1]).isEmpty else {
+                return AgentAnswer(text: "请给出话题名", jpeg: nil, isError: true)
+            }
+            let name = TopicPick.bare(args[1])
+            let own = post.tags.contains { TopicPick.bare($0) == name }
+            if !own {
+                guard post.suggested else { return AgentAnswer(text: "未勾选推荐话题，已跳过", jpeg: nil, isError: false) }
+                tool.attemptedRecommendations.append(name)
+            }
+            let added = await XhsWeb.addTopic(name, session: tool.session, tool: tool, isOwnTopic: own, isDry: !live)
+            return AgentAnswer(text: added ? "已选中蓝色话题 #\(name)" : "#\(name) 没选上，已跳过，继续填写下一项",
+                               jpeg: nil, isError: false)
+        }
+        let result = await tool.perform(args)
+        return AgentAnswer(text: result.text, jpeg: result.jpeg, isError: result.isError)
+    }
+
+    @MainActor
+    private static func runXhsFixed(_ post: Post, account: WebAccount, dir: URL, live: Bool,
+                                    stop: @escaping @Sendable () async -> Bool,
+                                    progress: @escaping @MainActor (String) -> Void,
+                                    pressing: @escaping @MainActor () async -> Void,
+                                    baseline: [String]? = nil) async -> Result {
+        var outcome = await XhsWeb.run(post, account: account, dir: dir, live: live, baseline: baseline,
+                                       stop: stop, progress: progress)
+        if case .recover(let recovery) = outcome {
+            outcome = await recoverXhs(post, account: account, dir: dir, live: live, stop: stop,
+                                       progress: progress, recovery: recovery)
+        }
+        switch outcome {
+        case .failed(let message):
+            return Result(state: "failed", message: message)
+        case .cancelled:
+            return Result(state: "failed", message: "已撤回", cancelled: true)
+        case .recover(let recovery):
+            return Result(state: "failed", message: "固定步骤在「\(recovery.stage)」没走完：\(recovery.reason)")
+        case .filled(let message, let topicNote):
+            #if PUBFLOW_TESTING
+            if !live { return Result(state: "done", message: message + topicNote) }
+            #endif
+            guard let ref = await finalButton(account.session, named: "发布") else {
+                return Result(state: "failed", message: "固定步骤已填好，但没找到可用的「发布」按钮，没发")
+            }
+            let topicSuffix = topicNote.isEmpty ? "" : "；" + topicNote
+            let submitted: [String: Any] = ["at": Date().timeIntervalSince1970 * 1000, "title": post.title,
+                                            "body": String(post.body.prefix(200)), "button": "发布", "topicNote": topicSuffix,
+                                            "accountNumber": account.number as Any, "accountName": account.label]
+            progress("正在点「发布」")
+            await pressing()
+            let result = await AgentBrowser.run(account.session, ["click", "@" + ref], timeout: 30)
+            try? await Task.sleep(for: .seconds(6))
+            try? await AgentBrowser.screenshot(account.session, to: dir.appending(path: "xhs-after.png"))
+            if !result.ok { return Result(state: "needs_user", message: "点「发布」时出错，请到平台确认这条稿是否发出", submitted: submitted) }
+            if post.nativeSchedule != nil { return Result(state: "awaiting_schedule", message: "已填平台定时并提交" + topicSuffix, submitted: submitted) }
+            return Result(state: "submitted", message: "已点「发布」", submitted: submitted, topicNote: topicSuffix)
+        }
+    }
+
+    @MainActor
+    private static func recoverXhs(_ post: Post, account: WebAccount, dir: URL, live: Bool,
+                                   stop: @escaping @Sendable () async -> Bool,
+                                   progress: @escaping @MainActor (String) -> Void,
+                                   recovery: XhsWeb.Recovery) async -> XhsWeb.Outcome {
+        let folder = dir.appending(path: "xhs-recovery", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tool = BrowserTool(session: account.session, fillOnly: true, folder: folder, files: post.files)
+        #if PUBFLOW_TESTING
+        func cleanTrial() async -> Bool {
+            guard !live else { return true }
+            guard let baseline = recovery.draftsBefore else { return false }
+            return await XhsWeb.cleanup(post.title, baseline: baseline, session: account.session, tool: tool, folder: folder,
+                                        nextShot: { name in
+                try await AgentBrowser.screenshot(account.session, to: folder.appending(path: "cleanup-\(name).png"))
+            })
+        }
+        #endif
+        guard let brain = try? await MacBrain.brain() else {
+            var reason = "\(recovery.reason)，恢复模型不可用，已停止发布"
+            #if PUBFLOW_TESTING
+            if !(await cleanTrial()) { reason += "，无法确认清除测试草稿" }
+            #endif
+            return .failed(reason)
+        }
+        let spec = AgentToolSpec(name: BrowserTool.name, description: BrowserTool.description, schema: BrowserTool.schema) { json in
+            let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+            let args = (o?["args"] as? [Any])?.map { "\($0)" } ?? []
+            let result = await Self.performFill(args, post: post, tool: tool, live: live)
+            #if PUBFLOW_TESTING
+            if !live { try? await AgentBrowser.screenshot(account.session, to: folder.appending(path: String(format: "auto-%03d.png", tool.calls))) }
+            #endif
+            return result
+        }
+        var texts: [String] = []
+        let loop = AgentLoop(brain: brain, tools: [spec]) { _ in progress("正在修复小红书页面") }
         let watcher = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
@@ -141,60 +380,39 @@ enum WebPublish {
             }
             return false
         }
-        let outcome = await loop.run(task(post, live: live), instructions: instructions, maxTurns: post.mode == "video" ? 90 : 70) { text in
-            texts.append(text)
+        progress("固定步骤遇到页面变化，请模型补缺失内容")
+        let result = await loop.run(XhsWeb.recoveryTask(post, recovery), instructions: XhsWeb.recoveryInstructions, maxTurns: 16) {
+            texts.append($0)
         }
         watcher.cancel()
-        let cancelled = await watcher.value
-        let log = tool.log.joined(separator: "\n")
-        try? log.write(to: steps.appending(path: "log.txt"), atomically: true, encoding: .utf8)
-        try? texts.joined(separator: "\n\n").write(to: steps.appending(path: "model.txt"), atomically: true, encoding: .utf8)
-        let shot = dir.appending(path: "\(site.rawValue).png")
-        try? await AgentBrowser.screenshot(account.session, to: shot)
-
-        if cancelled {
-            await AgentBrowser.close(account.session)
-            return Result(state: "failed", message: "已撤回，平台上可能留有草稿，请到草稿箱看看", cancelled: true)
+        if await watcher.value {
+            #if PUBFLOW_TESTING
+            if !(await cleanTrial()) { return .failed("已撤回，无法确认清除测试草稿") }
+            #endif
+            return .cancelled
         }
-        switch outcome {
-        case .failed(let why): return Result(state: "failed", message: "模型出错：" + String(why.prefix(120)))
-        case .overTurns: return Result(state: "failed", message: "步数用完了还没填好，没发")
-        case .stopped: return Result(state: "failed", message: "已停止")
-        case .done: break
+        try? tool.log.joined(separator: "\n").write(to: folder.appending(path: "log.txt"), atomically: true, encoding: .utf8)
+        try? texts.joined(separator: "\n\n").write(to: folder.appending(path: "model.txt"), atomically: true, encoding: .utf8)
+        #if PUBFLOW_TESTING
+        if !live { try? await AgentBrowser.screenshot(account.session, to: folder.appending(path: "recovered.png")) }
+        #endif
+        let topics = await XhsWeb.checkTopics(post, recommended: recovery.recommended + tool.attemptedRecommendations,
+                                              session: account.session)
+        var failure = topics.problem
+        if case .done = result, texts.reversed().lazy.compactMap(Self.lastJSON).first?["ok"] as? Bool == true {
+            if let problem = await XhsWeb.verifyFilled(post, session: account.session) { failure = "模型恢复后核对不通过：\(problem)" }
+        } else {
+            failure = "\(recovery.reason)，模型未能恢复，已停止发布"
         }
-        guard let final = texts.reversed().lazy.compactMap(Self.lastJSON).first else {
-            return Result(state: "failed", message: "模型没有回报填写结果，没发")
-        }
-        let filled = summary(final["filled"])
-        guard final["ok"] as? Bool == true else {
-            return Result(state: "failed", message: String(((final["why"] as? String) ?? "没填好").prefix(150)))
-        }
-        let button = (final["stopped_before"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !live {
-            let when = post.nativeSchedule.map { "，已填平台定时 · " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
-            let said = String("试运行\(when)，停在「\(button.isEmpty ? "发布" : button)」前。\(filled)".prefix(150))
-            // The screenshot of the filled page is taken: now the page is left and nothing of this post kept.
-            let tidy = await tidyUp(post, account: account, dir: dir, brain: brain, progress: progress)
-            return Result(state: "done", message: said + (said.hasSuffix("。") ? "" : "。") + tidy)
-        }
-        // The real post: the final button the model stopped before, pressed by the app once.
-        guard !button.isEmpty, let ref = await finalButton(account.session, named: button) else {
-            return Result(state: "needs_user", message: "填好了，但没找到「\(button)」按钮，没发。请到平台确认")
-        }
-        progress("正在点「\(button)」")
-        let submitted: [String: Any] = ["at": Date().timeIntervalSince1970 * 1000, "title": post.title,
-                                        "body": String(post.body.prefix(200)), "button": button,
-                                        "accountNumber": who.number as Any, "accountName": who.name as Any]
-        await pressing()
-        let r = await AgentBrowser.run(account.session, ["click", "@" + ref], timeout: 30)
-        try? await Task.sleep(for: .seconds(6))
-        try? await AgentBrowser.screenshot(account.session, to: dir.appending(path: "\(site.rawValue)-after.png"))
-        if !r.ok { return Result(state: "needs_user", message: "点「\(button)」时出错，请到平台确认这条稿是否发出", submitted: submitted) }
-        if post.nativeSchedule != nil { return Result(state: "awaiting_schedule", message: "已填平台定时并提交", submitted: submitted) }
-        let aside = filled.range(of: #"投稿页另有.*没动"#, options: .regularExpression).map { "（\(filled[$0])）" } ?? ""
-        return Result(state: "submitted", message: "已点「\(button)」" + aside, submitted: submitted)
+        #if PUBFLOW_TESTING
+        // Filled or not, a 试运行 leaves no draft (one the model could not finish would stay open in the editor).
+        if !(await cleanTrial()) { return .failed((failure ?? "已填到发布前") + "，无法确认清除测试草稿") }
+        #endif
+        if let failure { return .failed(failure) }
+        return .filled("固定步骤遇到问题（\(recovery.reason)），模型已补齐。标题、正文、图片、话题、地点和发布按钮已核对。", topicNote: topics.note)
     }
 
+    #if PUBFLOW_TESTING
     // MARK: 试运行收尾
 
     @MainActor
@@ -251,6 +469,8 @@ enum WebPublish {
         lines.append("最后停在重新打开的发布页（或草稿箱），回报 JSON。")
         return lines.joined(separator: "\n")
     }
+
+    #endif
 
     // MARK: Reading the post back (回查作品链接)
 
@@ -417,7 +637,7 @@ enum WebPublish {
     文字框：先 click 让它获得焦点，再用 fill 或 ["keyboard","type","文字"]；富文本编辑器 fill 不进去时用 keyboard type。换行用 ["press","Enter"]。
     上传：["upload","input[type=file]","文件1","文件2"]，选择器要对准接收这类文件的那个上传框；只能传任务里给的文件。页面上没有上传框、要点按钮才弹出选文件框时，把那个按钮的 @e 编号当元素：["upload","@eN","文件1",…]，工具会点它并把文件交给弹出的选文件框。上传后等缩略图或进度完成。
     硬规矩：只填写、不发出。绝不点「发布 / 发表 / 投稿 / Post」这类最终按钮，不存草稿、不退出登录、不删除任何东西、不切换账号；工具会拦下这些点击，被拦了就说明点错了。页面要求扫码、验证、登录时停下，在 why 里说明。
-    结束时：最后一条回复只输出一行 JSON：{"ok": true 或 false, "filled": {"标题": …, "正文": …, "图片张数" 或 "视频": …, "话题": [...], "可见范围": …, "其他": …}, "stopped_before": "最终按钮上的字（原样）", "why": "没做到的原因，做到了写空字符串"}。ok 只在该填的都填好、页面停在最终按钮前时才是 true；平台推荐的话题和活动是附带的，挑了几个、哪一个拿不准都不影响 ok（12-08：两单都填好了，只因一个推荐话题、活动拿不准写了 false）。
+    结束时：最后一条回复只输出一行 JSON：{"ok": true 或 false, "filled": {"标题": …, "正文": …, "图片张数" 或 "视频": …, "话题": [已加上的名称], "跳过的话题": [没加上的名称], "可见范围": …, "其他": …}, "stopped_before": "最终按钮上的字（原样）", "why": "没做到的原因，做到了写空字符串"}。话题列表只写名称，不带 #。稿子自带的话题、你挑的推荐话题和标签都逐个尝试，选不上、放不下就清掉这一项的残字，记入「跳过的话题」，继续下一项。不要重试、改写或换成相似词。话题和活动都是可选项，只要其他要求已满足、已停在最终按钮前，仍须回报 ok=true。
     """
 
     static func task(_ p: Post, live: Bool) -> String {
@@ -468,15 +688,23 @@ enum WebPublish {
         lines.append("这个平台要注意：")
         lines += tips(p).map { "- " + $0 }
         lines.append("")
+        #if PUBFLOW_TESTING
         lines.append(live ? "填好、核对无误后停下（最终按钮由 OneFlow 自己点）。" : "这是试运行：填好、核对无误后停下。")
+        #else
+        lines.append("填好、核对无误后停下（最终按钮由 OneFlow 自己点）。")
+        #endif
         return lines.joined(separator: "\n")
     }
 
     private static func tips(_ p: Post) -> [String] {
         switch p.platform {
         case .xhs:
-            var t = ["标题最多 20 个字，正文写在下面的正文编辑器里。",
-                     "话题要在正文末尾输入 # 加话题名，等话题列表出来后点选对应的那一项（选中后变蓝才算），不要只打字。"]
+            var t = ["标题最多 20 个字，正文写在下面的正文编辑器里。"]
+            if p.mode == "images" {
+                t.append(XhsTopicRules.recoveryTopicInstructions(ownTopics: p.tags, suggestionsEnabled: p.suggested))
+            } else {
+                t.append("话题要在正文末尾输入 # 加话题名，等话题列表出来后点选对应的那一项（选中后变蓝才算），不要只打字。")
+            }
             if p.suggested {
                 t.append("话题顺序：先放小红书推荐的话题里和这条笔记内容相符的，最多 5 个：按意思看这条笔记讲的是什么（标题、正文、稿子自己的话题和地点合起来看），像本人自己挑话题那样：话题说的就是这件事、这个地方、这个人或这个季节才算相符；只是和标题里某几个字一样、意思不相干的不算（比如「随风飘动的蓝丝带」不带「随风」「飘动」）；别的城市、别的人、别的题材、别的季节的不要，婚纱写真、比赛、攻略教程、约拍、好物、开店加盟这类和这条不是一回事的不要，科技、节日、测试的不要；拿不准的不带；相符的按推荐列表的顺序取；后面放稿子自己的话题；话题总共不超过 10 个。")
                 t.append("活动：只在有和这条笔记明显相关的活动时选一个参加（关联活动、参与活动）：活动名和标题、正文有两个相同的词（比如「秋天」「胶片」），或活动名里有稿子自己的话题或地点，或活动名有一个相同的词、简介里再有两个。泛泛的拍照、记录、打卡类（比如「此刻存档计划」「Pick你的每周时刻」）不算相关；要发视频、直播、播客、带货或指定品牌产品的不选；没有相关的就不选。活动看不清、拿不准就不关联，照常回报填好：活动不关联不算没填好。")
@@ -506,20 +734,20 @@ enum WebPublish {
         case .bili:
             if p.mode == "video" {
                 let file = p.video?.deletingPathExtension().lastPathComponent ?? "video"
-                return ["这是视频投稿：上传视频后填标题（最多 80 字）、简介（写正文）、标签（每个标签输完按回车，最多 10 个，用稿子自己的话题）。",
+                return ["这是视频投稿：上传视频后填标题（最多 80 字）、简介（写正文）、标签（每个标签输完按回车，最多 10 个，用稿子自己的话题）。如果一个都没加上、平台要求至少一个，就从平台分区推荐里选可用的标签，选不上的仍要记下。",
                         "投稿页可能写着「本地浏览器存在 N 个未提交的视频」：那是以前留下的，不点、不清、不接着传它们，照常上传这次的视频；在 filled 的「其他」里写「投稿页另有 N 个以前没提交的视频，没动」。",
                         "视频传完后，B 站会按文件名自动填标题（这次的文件名是「\(file)」）：自动填的标题和它对不上，说明表单里是以前的视频，停下，ok 写 false，why 写「投稿页里的视频不是这次传的」。对得上再把标题改成稿子的标题。",
                         "「创作声明」保持页面默认（「内容无需标注」就是原创），不用找「自制」：投稿页现在没有自制 / 转载的单选。它要是写着「内容为转载」就停下，ok 写 false，why 写「创作声明是转载」。分区用平台自动推荐的。",
                         "最终按钮是「立即投稿」。"]
             }
-            return ["这是动态：在发动态的输入框写标题和正文。",
+            return ["这是动态：在发动态的输入框写标题和正文，话题写成 #话题# 放最后。",
                     "图片：页面上没有上传框，点输入框下面的图片按钮会直接弹选文件框，所以用 [\"upload\",\"图片按钮的 @eN\",文件…] 上传。",
                     "最终按钮是「发布」。"]
         case .x:
             if p.mode == "article" {
                 return ["这是 X 的文章（Articles）：标题、正文按块填，插图用编辑器里的插入图片。", "最终按钮是「Publish」。"]
             }
-            return ["X 一条帖子最多 280 字：标题和正文合在一起（标题在第一行），话题写成 #话题 放最后，超出就把正文截短，不要拆成多条。",
+            return ["X 一条帖子最多 280 字：标题和正文用空行隔开，话题写成 #话题 放最后，放不下的话题跳过。标题和正文放不下就停下，回报失败。",
                     "图片最多 4 张，多的不传。",
                     "最终按钮是「Post」（中文界面是「发帖」）。"]
         case .wx:
@@ -529,7 +757,7 @@ enum WebPublish {
                         "不要点「保存为草稿」「群发」「发表」。最终按钮是「发表」。"]
             }
             return ["在公众号首页点「新的创作」→「贴图」，编辑器会在新标签页打开：用 [\"tab\",\"list\"] 看标签页，切到新的那个。",
-                    "上传图片，填标题和正文。", "不要点「保存为草稿」「群发」「发表」。最终按钮是「发表」。"]
+                    "上传图片，填标题和正文，话题写成 #话题 放最后。", "不要点「保存为草稿」「群发」「发表」。最终按钮是「发表」。"]
         }
     }
 

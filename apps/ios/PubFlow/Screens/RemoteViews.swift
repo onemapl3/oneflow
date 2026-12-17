@@ -51,7 +51,7 @@ struct RemoteOriginLine: View {
         case let .offline(name, _, _):
             return "\(name) 离线 · 有 \(pendingCount) 项修改待同步，上线后自动补传"
         case .serverUnreachable:
-            return "连不上自建服务器 · 有 \(pendingCount) 项修改待同步"
+            return "\(Way.after("连不上")) · 有 \(pendingCount) 项修改待同步"
         default:
             return "\(status.detailLine) · 有 \(pendingCount) 项修改待同步"
         }

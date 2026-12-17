@@ -9,7 +9,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.3.2"
-    CURRENT_PROJECT_VERSION: "89"
+    CURRENT_PROJECT_VERSION: "92"
     PUBFLOW_BUNDLE_ID: org.example.oneflow
     # Poki's launcher header (Vendor/Poki/include): the app's bridging header includes it, and the unit tests that
     # import the app read that bridging header too, so every target can find it.
@@ -75,6 +75,9 @@ targets:
         com.apple.developer.icloud-container-identifiers: [iCloud.org.example.oneflow]
         com.apple.developer.icloud-services: [CloudKit]
         aps-environment: development
+        # OneFlow 官方服务器: Apple's own sign-in sheet on iPhone and iPad. Not in the Mac's file: a
+        # Developer ID build cannot carry it and would not notarize; the Mac signs in in a browser window instead.
+        com.apple.developer.applesignin: [Default]
     info:
       path: PubFlow-Info.plist
       properties:
@@ -121,6 +124,8 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: OneFlow 读取相册里的照片，用来选片、加边框和排合集。
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: OneFlow 把拼图和发朋友圈用的图存回相册。
         INFOPLIST_KEY_NSCameraUsageDescription: OneFlow 用相机扫发布机上的配对二维码。
@@ -209,6 +214,20 @@ targets:
         BUNDLE_LOADER: $(TEST_HOST)
         PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.pairtests
         CODE_SIGN_STYLE: Automatic
+  PubFlowReleaseTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PubFlowReleaseTests
+    dependencies:
+      - target: PubFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PubFlow.app/PubFlow
+        BUNDLE_LOADER: $(TEST_HOST)
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.oneflow.releasetests
+        CODE_SIGN_STYLE: Automatic
   PubFlowEditTests:
     type: bundle.unit-test
     platform: iOS
@@ -260,6 +279,15 @@ schemes:
       config: Debug
       targets:
         - PubFlowPairTests
+  PubFlowRelease:
+    build:
+      targets:
+        PubFlow: all
+        PubFlowReleaseTests: [test]
+    test:
+      config: Release
+      targets:
+        - PubFlowReleaseTests
   # The photo editor's pipeline and model: xcodebuild test -scheme PubFlowEdit ...
   PubFlowEdit:
     build:

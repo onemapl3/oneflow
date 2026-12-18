@@ -231,7 +231,7 @@ final class MusicVideoTests: XCTestCase {
         XCTAssertNil(MusicStore.resolve("gone.mp3", id: nil))
         XCTAssertNil(MusicStore.resolve("song.mp3", id: "0000"))
         // Another song, another video; a photo edited in Photos, another video.
-        let src = VideoSource(ids: ids, items: [:], styles: [:], signature: SignatureSettings())
+        let src = VideoSource(ids: ids, items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         let e = VideoEdit(song: "song.mp3")
         XCTAssertNotEqual(VideoMaker.key(edit: e, source: src, song: inA), VideoMaker.key(edit: e, source: src, song: inB))
         XCTAssertNotEqual(VideoMaker.key(edit: e, source: src, song: inA, photos: "1"), VideoMaker.key(edit: e, source: src, song: inA, photos: "2"))
@@ -271,7 +271,7 @@ final class MusicVideoTests: XCTestCase {
         defer { MusicStore.setChoice(nil, for: post.id) }
         XCTAssertEqual(VideoEdit.of(post).song, "old.mp3")
         XCTAssertNotNil(Store.whyNotSend(post, in: p, blocked: false))
-        let src = VideoSource(ids: ["a"], items: [:], styles: [:], signature: SignatureSettings())
+        let src = VideoSource(ids: ["a"], items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         do {
             _ = try await VideoMaker.shared.make(owner: post.id, edit: VideoEdit.of(post), source: src)
             XCTFail("cut without its song")
@@ -296,7 +296,7 @@ final class MusicVideoTests: XCTestCase {
     func testOnlyTheLatestSongPickCounts() {
         _ = musicFolder()
         var saved: [VideoEdit] = []
-        let s = VideoSession(edit: VideoEdit(song: nil), source: VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings()),
+        let s = VideoSession(edit: VideoEdit(song: nil), source: VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings(text: "studio")),
                              locked: false) { saved.append($0) }
         let slow = s.songRequest()
         let quick = s.songRequest()
@@ -417,7 +417,7 @@ final class MusicVideoTests: XCTestCase {
     func testAnotherSongDropsTheLastOnesBeatsAtOnce() async throws {
         _ = musicFolder()
         let a = try XCTUnwrap(DemoSong.make())
-        let s = VideoSession(edit: VideoEdit(song: nil), source: VideoSource(ids: ids, items: [:], styles: [:], signature: SignatureSettings()),
+        let s = VideoSession(edit: VideoEdit(song: nil), source: VideoSource(ids: ids, items: [:], styles: [:], signature: SignatureSettings(text: "studio")),
                              locked: false) { _ in }
         s.setSong(a, id: MusicStore.digest(a))
         let deadline = Date().addingTimeInterval(20)

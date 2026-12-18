@@ -489,7 +489,14 @@ enum XhsWeb {
         }
         let button = await read(session, XhsWeb.Page.draftButton)
         guard let button else { throw Stop.failed("无法读取小红书草稿箱，不能安全试运行") }
-        if button["total"] as? Int == 0 { return [] }
+        // The page was opened again above, so its upload box is marked again before the upload uses it (an empty 草稿箱
+        // went straight to the upload with nothing marked: 「不是上传框」).
+        if button["total"] as? Int == 0 {
+            guard await AgentBrowser.poll(30, every: 0.5, { await read(session, XhsWeb.Page.ready)?["file"] as? Bool == true }) else {
+                throw Stop.failed("发布页没有回来")
+            }
+            return []
+        }
         let result = await tool.perform(["click", "[data-oneflow=\"drafts\"]"])
         guard !result.isError, let rows = await draftList(session) else { throw Stop.failed("无法读取小红书已有草稿，不能安全试运行") }
         _ = await AgentBrowser.run(session, ["press", "Escape"])

@@ -295,7 +295,7 @@ final class MarkKitTests: XCTestCase {
     func testKitMarkTakesShadowOutlineAndPlate() throws {
         _ = try installedKit()
         let photo = solid(UIColor(white: 0.72, alpha: 1), 1200, 1600)
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kitId
         func render(_ fx: MarkEffects?) throws -> CGImage {
             var style = FrameStyle(template: .none)
@@ -328,7 +328,7 @@ final class MarkKitTests: XCTestCase {
         // An imported red picture, no look: drawn in its own colors (the old way), not through the painter.
         var style = FrameStyle(template: .white)
         style.sign = true
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         let red = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 100)).image { ctx in
             UIColor.red.setFill()
             ctx.cgContext.fill(CGRect(x: 0, y: 0, width: 300, height: 100))
@@ -422,7 +422,7 @@ final class MarkKitTests: XCTestCase {
     func testQuietMarkOnOldStyleDefaultsToPhotographyAndRespectsTinySwitch() throws {
         _ = try installedKit()
         let photo = solid(.black, 1000, 1200)
-        var signature = SignatureSettings()
+        var signature = SignatureSettings(text: "studio")
         signature.kit = kitId
         var info = PhotoInfo()
         info.date = Date(timeIntervalSince1970: 1_761_000_000)
@@ -460,7 +460,7 @@ final class MarkKitTests: XCTestCase {
         style.markLook = .white
         style.markAutoOpacity = false
         style.signCenter = CGPoint(x: 0.375, y: 0.62)
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kit.id
         func render() -> FrameRenderer.Result {
             FrameRenderer.renderWithReport(photo: photo, style: style, info: PhotoInfo(), canvas: canvas, signature: sig)
@@ -494,7 +494,7 @@ final class MarkKitTests: XCTestCase {
 
     func testEveryKitLookRemainsVisibleAtMinimumSizeAndFadesToZero() throws {
         let kit = try installedKit()
-        var signature = SignatureSettings()
+        var signature = SignatureSettings(text: "studio")
         signature.kit = kit.id
         var style = FrameStyle(template: .none)
         style.sign = true
@@ -520,7 +520,7 @@ final class MarkKitTests: XCTestCase {
     }
 
     func testOrientationPlacementSurvivesReopenAndPortraitCanvas() throws {
-        var signature = SignatureSettings()
+        var signature = SignatureSettings(text: "studio")
         signature.kit = try installedKit().id
         let wide = solid(.black, 600, 400)
         let tall = solid(.black, 400, 600)
@@ -586,7 +586,7 @@ final class MarkKitTests: XCTestCase {
         try checkFullWidthPhotography(kit)
         try checkWeights(kit)
 
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kit.id
         var style = FrameStyle.preset(.signature)
         style.applyMarkUse(.quiet)
@@ -610,7 +610,7 @@ final class MarkKitTests: XCTestCase {
     }
 
     private func checkPrintedGlyphs(kit: MarkKit) throws {
-        var signature = SignatureSettings()
+        var signature = SignatureSettings(text: "studio")
         signature.kit = kit.id
         var style = FrameStyle(template: .none)
         style.sign = true
@@ -664,7 +664,7 @@ final class MarkKitTests: XCTestCase {
             c.fill(CGRect(x: 5, y: 5, width: 110, height: 50))
         }))
         defer { MarkStore.remove(named: name) }
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.image = name
         var style = FrameStyle(template: .none)
         style.sign = true
@@ -689,7 +689,7 @@ final class MarkKitTests: XCTestCase {
     }
 
     func testTextSignatureKeepsFontSizeAsTrackingIncreases() throws {
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.text = "STUDIO STUDIO"
         sig.style = .sans
         let normal = Signature.image(sig), wide = Signature.image(sig, tracking: 0.6)
@@ -720,7 +720,7 @@ final class MarkKitTests: XCTestCase {
             }
         }
         if photos.isEmpty { photos = [gradient(1200, 1600), halves(top: .white, bottom: .black, 1600, 1200)] }
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kit.id
         var tiles: [UIImage] = []
         let rows: [(MarkUse, MarkLook?)] = [(.quiet, nil), (.cover, nil), (.veil, nil), (.leaf, nil), (.quiet, .box), (.cover, .tint),
@@ -749,7 +749,7 @@ final class MarkKitTests: XCTestCase {
     // MARK: helpers
 
     private func renderPair(_ photo: CGImage, use: MarkUse, look: MarkLook?) throws -> (CGImage, CGImage) {
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kitId
         var style = FrameStyle(template: .none)
         style.sign = true

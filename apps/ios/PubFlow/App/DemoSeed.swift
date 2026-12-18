@@ -34,6 +34,14 @@ enum DemoSeed {
 
     static func `is`(_ name: String) -> Bool { enabled && route == name }
 
+    /// Demo runs draw the name builds before 95 had by default when none is typed, so their pictures and the tests on them
+    /// stay as they were; `-pfNewUser` leaves it as a new install has it (none).
+    @MainActor static func nameSignature(_ store: Store) {
+        guard enabled, !args.contains("-pfNewUser"),
+              store.settings.signature.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        store.settings.signature.text = SignatureSettings.earlierName
+    }
+
     static var previewViewport: CGSize? {
         guard enabled, args.contains("-pfPreviewFolder"), let index = args.firstIndex(of: "-pfPreviewViewport"),
               index + 2 < args.count, let width = Int(args[index + 1]), let height = Int(args[index + 2]),
@@ -234,7 +242,7 @@ enum DemoSeed {
             }
             if route == "article-marks" {
                 seedPublishers()
-                store.settings.signature = SignatureSettings()
+                store.settings.signature = SignatureSettings(text: SignatureSettings.earlierName)
                 store.settings.publishQuality = .original
                 let project = store.createProject(name: "长文配图", items: items)
                 let ids = items.map(\.id)

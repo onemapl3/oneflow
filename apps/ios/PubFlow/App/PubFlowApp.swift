@@ -295,8 +295,14 @@ struct RootView: View {
                 FileImport.add(files, to: FileImport.target(router), store: store, router: router, toaster: toaster)
             })
             .task {
-                // First, before anything that waits on the network.
-                if Welcome.due { router.welcome = true }
+                // First, before anything that waits on the network. The signature before anything changes whether this
+                // device counts as in use (`mendSkipOnPublisher` changes the way).
+                store.settleSignature(inUse: Welcome.inUse(store))
+                #if DEBUG
+                DemoSeed.nameSignature(store)
+                #endif
+                Welcome.mendSkipOnPublisher()
+                if Welcome.due(store) { router.welcome = true }
                 let scratch = ProcessInfo.processInfo.arguments.contains("-pfScratchStore")
                 #if targetEnvironment(macCatalyst)
                 MacWindow.sizeWhenActive()

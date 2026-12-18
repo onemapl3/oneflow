@@ -110,7 +110,9 @@ struct MacPublisherView: View {
             if worker.cloudOnly {
                 Text("登着同一个 Apple 账户的设备经 iCloud 同步交来的发布稿由本机直接领取。")
             } else if worker.running {
-                let via = "手机" + worker.after("经") + "交来的发布稿由本机直接领取"
+                // As the official space's own 发布机: this Mac's own 发布稿 come this way too.
+                let via = worker.runsSpaceOpened ? "手机和这台 Mac 上写的发布稿，经 OneFlow 官方服务器由本机领取"
+                                                 : "手机" + worker.after("经") + "交来的发布稿由本机直接领取"
                 Text(cloud.listening ? via + "；经 iCloud 交来的" + worker.after("先转到") + "，同一条稿只发一次。" : via + "。")
             }
         }

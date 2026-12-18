@@ -660,7 +660,10 @@ final class SpaceSync: ObservableObject {
     }
 
     /// Signed in with Apple: every 发布机 of the space is in this device's 发布机 list with no pairing (each gets its own key
-    /// for this device), and one taken out of the space goes from it. This device's own 发布机 is not one to send to.
+    /// for this device), and one taken out of the space goes from it. A Mac's own 发布机 there is in its list too, as
+    /// 「这台 Mac」: a Mac on its own writes and sends to itself through the relay, as a Mac paired with its own server
+    /// does (otherwise a lone Mac says 还没有添加发布机). Not while this Mac runs as another 发布机 (this Mac's token
+    /// file), which would leave it there with nothing taking its posts.
     private func takeSpacePublishers(_ list: [SpacePublisherInfo], of id: SavedIdentity, client: SpaceClient) async {
         // One at a time: a key asked for again revokes the one before, so two refreshes at once (signing in, the check of
         // the way, the loop) would leave the 发布机 with a dead key.
@@ -669,17 +672,19 @@ final class SpaceSync: ObservableObject {
         defer { takingPublishers = false }
         let book = PublisherBook.shared
         var own: String?
+        var sendsToOwn = false
         #if targetEnvironment(macCatalyst)
         own = RelayIdentity.spaceOpened()?.publisher
+        sendsToOwn = MacWorker.shared.runsSpaceOpened
         #endif
-        let wanted = list.filter { $0.id != own }
+        let wanted = list.filter { $0.id != own || sendsToOwn }
         for p in book.saved.publishers where OfficialRelay.isOfficial(p.relay) && !wanted.contains(where: { $0.id == p.publisher }) {
             book.remove(p.id)
         }
         for p in wanted where book.publisher(PairedPublisher.key(relay: id.relayURL, publisher: p.id)) == nil {
             guard let key = try? await client.publisherKey(p.id) else { continue }
-            let paired = PairedPublisher(publisher: p.id, name: p.name, relay: id.relayURL, device: key.device.id,
-                                         deviceName: id.deviceName, paired: Date(), kind: p.kind)
+            let paired = PairedPublisher(publisher: p.id, name: p.id == own ? Dev.this : p.name, relay: id.relayURL,
+                                         device: key.device.id, deviceName: id.deviceName, paired: Date(), kind: p.kind)
             book.add(paired, token: key.token, lead: false)
         }
     }

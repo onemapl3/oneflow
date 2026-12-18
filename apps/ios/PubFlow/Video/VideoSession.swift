@@ -40,7 +40,8 @@ struct VideoSource: Equatable {
     func place(_ e: VideoEdit) -> (String, CGSize) async -> CGImage? {
         let slides = Dictionary(e.slides(from: ids).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let fill = e.backdrop
-        let mark = e.mark ? Signature.image(e.markSign ?? signature).cgImage : nil
+        let sign = e.markSign ?? signature
+        let mark = e.mark && !Signature.blank(sign) ? Signature.image(sign).cgImage : nil
         let spot = e.markSpot, border = e.border, borderColor = e.borderColor
         return { id, size in
             guard let slide = slides[id], !Task.isCancelled else { return nil }

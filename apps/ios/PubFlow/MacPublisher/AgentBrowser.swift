@@ -15,12 +15,13 @@ enum AgentBrowser {
     static var oneflowRoot: URL { URL(fileURLWithPath: realHome).appending(path: "Library/Application Support/OneFlow", directoryHint: .isDirectory) }
     static var profilesRoot: URL { oneflowRoot.appending(path: "browser", directoryHint: .isDirectory) }
 
-    /// agent-browser inside the app (Contents/MacOS/agent-browser), or, in a test build, one named by ONEFLOW_AGENT_BROWSER.
+    /// agent-browser inside the app (Contents/MacOS/agent-browser), or, in a test build, one named by ONEFLOW_AGENT_BROWSER
+    /// (first: a test copy of the app carries the real one too).
     static var binary: String? {
-        if let p = Bundle.main.url(forAuxiliaryExecutable: "agent-browser")?.path, FileManager.default.isExecutableFile(atPath: p) { return p }
         #if PUBFLOW_TESTING
         if let p = ProcessInfo.processInfo.environment["ONEFLOW_AGENT_BROWSER"], FileManager.default.isExecutableFile(atPath: p) { return p }
         #endif
+        if let p = Bundle.main.url(forAuxiliaryExecutable: "agent-browser")?.path, FileManager.default.isExecutableFile(atPath: p) { return p }
         return nil
     }
 

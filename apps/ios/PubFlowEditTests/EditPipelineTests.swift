@@ -285,7 +285,7 @@ final class EditPipelineTests: XCTestCase {
                 geo.flipH = flip ? true : nil
                 let editor = pixels(Edits.cgImage(Edits.orient(CIImage(cgImage: img), rot: rot, flipH: flip))!)
                 let ready = Edits.prepare(src, adjust: nil, geo: geo, seed: 0)
-                let out = Renderer.render(ready, recipe: Recipe(geo: geo), outLong: 240, signature: SignatureSettings())
+                let out = Renderer.render(ready, recipe: Recipe(geo: geo), outLong: 240, signature: SignatureSettings(text: "studio"))
                 let renderer = pixels(out.cgImage!)
                 XCTAssertEqual(editor.w, renderer.w, "rot \(rot) flip \(flip)")
                 XCTAssertEqual(editor.h, renderer.h, "rot \(rot) flip \(flip)")
@@ -302,10 +302,10 @@ final class EditPipelineTests: XCTestCase {
         let src = SourcePhoto(image: testImage(), facts: PhotoFacts())
         let spec = OutputSpec(look: .none, sign: false)
         let size = CGSize(width: 300, height: 400)
-        let plain = pixels(Output.render(src, geo: Geo(), spec: spec, signature: SignatureSettings(), size: size).cgImage!)
+        let plain = pixels(Output.render(src, geo: Geo(), spec: spec, signature: SignatureSettings(text: "studio"), size: size).cgImage!)
         var it = PItem(id: "p", w: 300, h: 200)
         it.adjust = adjust(.exposure, 80)
-        let edited = pixels(Output.render(src, item: it, spec: spec, signature: SignatureSettings(), size: size).cgImage!)
+        let edited = pixels(Output.render(src, item: it, spec: spec, signature: SignatureSettings(text: "studio"), size: size).cgImage!)
         XCTAssertGreaterThan(edited.mean().l, plain.mean().l + 0.1)
     }
 
@@ -353,9 +353,9 @@ final class EditPipelineTests: XCTestCase {
         XCTAssertNotEqual(item.editKey, PItem(id: "building", w: 800, h: 600).editKey)
         try assertPlumb(Output.prepared(src, item: item))
         let published = Output.render(src, item: item, spec: OutputSpec(look: .none, sign: false),
-                                      signature: SignatureSettings(), aspect: .original, long: 800)
+                                      signature: SignatureSettings(text: "studio"), aspect: .original, long: 800)
         try assertPlumb(XCTUnwrap(published.cgImage))
-        let live = LiveStyle.Look(item: item, style: .preset(.none), info: PhotoInfo(), signature: SignatureSettings(),
+        let live = LiveStyle.Look(item: item, style: .preset(.none), info: PhotoInfo(), signature: SignatureSettings(text: "studio"),
                                   facts: src.facts, reference: Output.prepared(src, item: item), canvas: .original(long: 800))
         try assertPlumb(XCTUnwrap(live.render(src.image).cgImage))
     }
@@ -490,11 +490,11 @@ final class EditPipelineTests: XCTestCase {
         let style = FrameStyle.preset(.white)
         let canvas = CanvasSpec.fixed(.r3x4, width: 300)
         var it = PItem(id: "p", w: 300, h: 200)
-        let plain = Output.render(src, item: it, style: style, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings()).cgImage!
+        let plain = Output.render(src, item: it, style: style, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings(text: "studio")).cgImage!
         XCTAssertEqual(plain.width, 300)
         XCTAssertEqual(plain.height, 400)
         it.adjust = adjust(.exposure, 80)
-        let edited = Output.render(src, item: it, style: style, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings()).cgImage!
+        let edited = Output.render(src, item: it, style: style, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings(text: "studio")).cgImage!
         XCTAssertEqual(edited.width, 300)
         XCTAssertEqual(edited.height, 400)
         XCTAssertGreaterThan(pixels(edited).mean().l, pixels(plain).mean().l + 0.05, "the adjustment did not reach the styled render")
@@ -506,7 +506,7 @@ final class EditPipelineTests: XCTestCase {
         let source = SourcePhoto(image: input, facts: PhotoFacts())
         let reference = pixels(input)
         var item = PItem(id: "landscape", w: 300, h: 200)
-        let sig = SignatureSettings()
+        let sig = SignatureSettings(text: "studio")
         let style = FrameStyle.preset(.signature)
         XCTAssertEqual(Output.renderFull(source, item: item, style: style, info: PhotoInfo(), aspect: .original, signature: sig,
                                          limit: .album).size, CGSize(width: 300, height: 200))

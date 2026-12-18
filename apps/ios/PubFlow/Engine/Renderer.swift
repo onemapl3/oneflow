@@ -24,7 +24,9 @@ enum SignatureStyle: String, Codable, CaseIterable, Identifiable {
 }
 
 struct SignatureSettings: Codable, Hashable {
-    var text = "studio"
+    /// The name drawn in type. Empty on a new install; a signature with nothing to draw is left out of the picture
+    /// (`Signature.blank`).
+    var text = ""
     var style: SignatureStyle = .script
     var white = true
     /// 我的水印: file name of an imported picture in MarkStore; nil uses the text above.
@@ -41,6 +43,10 @@ struct SignatureSettings: Codable, Hashable {
 
     /// The installed kit this signature uses, if any.
     var markKit: MarkKit? { kit.flatMap(MarkKits.load) }
+
+    /// What builds before 95 drew when no name was typed (their default, and what an empty name fell back to). A device
+    /// already in use keeps drawing it (`Store.settleSignature`).
+    static let earlierName = "studio"
 }
 
 enum Signature {
@@ -63,7 +69,14 @@ enum Signature {
         return s.image.flatMap { MarkStore.image(named: $0) }
     }
 
-    /// The signature as a transparent image: the kit or the imported picture, or the text as a 900x260 image.
+    /// Nothing to draw: no name typed, and no kit or picture that loads. The watermark is then left out of the picture,
+    /// with the room it takes in a frame (as a camera brand watermark with nothing to say), never a gap or a stand-in name.
+    static func blank(_ s: SignatureSettings) -> Bool {
+        s.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mark(s) == nil
+    }
+
+    /// The signature as a transparent image: the kit or the imported picture, or the text as a 900x260 image (clear when
+    /// there is none, `blank`).
     static func image(_ s: SignatureSettings, tracking: Double = 0, weight: Double = 0, fullInk: Bool = false) -> UIImage {
         if fullInk, s.markKit == nil, let name = s.image, let solid = MarkStore.fullInkImage(named: name) { return solid }
         if let m = mark(s) { return m }
@@ -74,7 +87,7 @@ enum Signature {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = false
-        let text = s.text.isEmpty ? "studio" : s.text
+        let text = s.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : s.text
         var font: UIFont
         var kern: CGFloat = 0
         switch s.style {
@@ -270,7 +283,8 @@ enum Renderer {
         let list = layout(srcW: CGFloat(src.image.width), srcH: CGFloat(src.image.height), recipe: recipe,
                           outLong: 1000, facts: src.facts, wmAspect: sig.size.width / sig.size.height)
         let scale = outLong / max(list.size.width, list.size.height)
-        return render(list, photo: src.image, scale: scale, signature: sig, recolor: Signature.mark(signature) == nil)
+        return render(list, photo: src.image, scale: scale, signature: Signature.blank(signature) ? nil : sig,
+                      recolor: Signature.mark(signature) == nil)
     }
 }
 

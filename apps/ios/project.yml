@@ -9,7 +9,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.3.2"
-    CURRENT_PROJECT_VERSION: "92"
+    CURRENT_PROJECT_VERSION: "95"
     PUBFLOW_BUNDLE_ID: org.example.oneflow
     # Poki's launcher header (Vendor/Poki/include): the app's bridging header includes it, and the unit tests that
     # import the app read that bridging header too, so every target can find it.
@@ -98,6 +98,7 @@ targets:
         # Simplified Chinese: the system's own panels and menus (file panel, File/Edit/View) speak the language the app lists.
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
+        # Xcode writes PRODUCT_NAME (PubFlow) over this one: the name people see is in PubFlow/Brand/*.lproj/InfoPlist.strings.
         CFBundleName: OneFlow
         # Photos and folders opened with OneFlow on the Mac (dragged onto its icon, 打开方式): taken by reference.
         CFBundleDocumentTypes:

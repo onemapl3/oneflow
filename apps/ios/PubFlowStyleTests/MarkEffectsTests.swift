@@ -70,7 +70,7 @@ final class MarkEffectsTests: XCTestCase {
         XCTAssertGreaterThan(dark.maxY - ink.maxY, 2, "room under them")
         // The text signature is drawn on a 900×260 canvas mostly empty: the plate hugs the letters, not that.
         let rect = try XCTUnwrap(FrameRenderer.renderWithReport(photo: photo, style: style(look: .white, effects: fx), info: PhotoInfo(),
-                                                                canvas: canvas, signature: SignatureSettings()).signatureRect)
+                                                                canvas: canvas, signature: SignatureSettings(text: "studio")).signatureRect)
         XCTAssertLessThan(dark.height, rect.height * 0.95)
         // Solid: a filled rectangle, not an outline.
         XCTAssertGreaterThan(Double(count(img, in: dark) { $0 < 0.1 }), Double(dark.width * dark.height) * 0.45)
@@ -136,7 +136,7 @@ final class MarkEffectsTests: XCTestCase {
         m.markEffects = MarkEffects()
         m.markEffects?.plate = plate("#FFFFFF", opacity: 1, radius: 0.5, padding: 0.5)
         s.mark = m
-        let sig = SignatureSettings()
+        let sig = SignatureSettings(text: "studio")
         XCTAssertNil(MarkPlan.make(style: s, signature: sig.resolved(for: s.signatureSource), info: PhotoInfo(), photo: solid(.gray, 100, 100)),
                      "原色 is drawn as it is, without the painter")
         let img = try XCTUnwrap(FrameRenderer.render(photo: solid(.black, 1200, 1600), style: s, info: PhotoInfo(), canvas: canvas, signature: sig).cgImage)
@@ -156,7 +156,7 @@ final class MarkEffectsTests: XCTestCase {
         var s = style(look: .color)
         s.markColor = "#FF0000"
         let img = try XCTUnwrap(FrameRenderer.render(photo: solid(UIColor(white: 0.5, alpha: 1), 1200, 1600), style: s, info: PhotoInfo(),
-                                                     canvas: canvas, signature: SignatureSettings()).cgImage)
+                                                     canvas: canvas, signature: SignatureSettings(text: "studio")).cgImage)
         let px = pixels(img)
         var reds = 0
         for y in stride(from: 0, to: img.height, by: 2) {
@@ -185,7 +185,7 @@ final class MarkEffectsTests: XCTestCase {
         let json = String(data: try JSONEncoder().encode(s), encoding: .utf8)!
         s = try JSONDecoder().decode(FrameStyle.self, from: Data(json.replacingOccurrences(of: "{", with: "{\"markEffects\":{},", range: json.range(of: "{")).utf8))
         XCTAssertNil(s.markEffects, "an empty set of effects is none")
-        let after = try XCTUnwrap(FrameRenderer.render(photo: photo, style: s, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings()).cgImage)
+        let after = try XCTUnwrap(FrameRenderer.render(photo: photo, style: s, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings(text: "studio")).cgImage)
         XCTAssertEqual(pixels(after).bytes, pixels(before).bytes)
         XCTAssertNil(MarkEffectsLayer(MarkEffects(), shape: photo, rect: CGRect(x: 0, y: 0, width: 10, height: 10)))
     }
@@ -212,7 +212,7 @@ final class MarkEffectsTests: XCTestCase {
         s.mark = m
         let t0 = Date()
         let img = try XCTUnwrap(FrameRenderer.render(photo: solid(UIColor(white: 0.7, alpha: 1), 4000, 4000), style: s, info: PhotoInfo(),
-                                                     canvas: CanvasSpec.fixed(.r1x1, width: 4000), signature: SignatureSettings()).cgImage)
+                                                     canvas: CanvasSpec.fixed(.r1x1, width: 4000), signature: SignatureSettings(text: "studio")).cgImage)
         XCTAssertLessThan(Date().timeIntervalSince(t0), 8)
         XCTAssertGreaterThan(count(img) { $0 < 0.1 }, 100_000, "the outline and the shadow are there")
     }
@@ -231,7 +231,7 @@ final class MarkEffectsTests: XCTestCase {
         s.mark = m
         let size = 1080
         let r = FrameRenderer.renderWithReport(photo: solid(UIColor(white: 0.7, alpha: 1), 1200, 1200), style: s, info: PhotoInfo(),
-                                               canvas: CanvasSpec.fixed(.r1x1, width: CGFloat(size)), signature: SignatureSettings())
+                                               canvas: CanvasSpec.fixed(.r1x1, width: CGFloat(size)), signature: SignatureSettings(text: "studio"))
         let img = try XCTUnwrap(r.image.cgImage)
         let plateBox = try XCTUnwrap(bounds(img) { $0 < 0.1 }, "a black plate")
         XCTAssertLessThan(plateBox.maxX, CGFloat(size) - 10, "not cut at the right edge")
@@ -255,7 +255,7 @@ final class MarkEffectsTests: XCTestCase {
         defer { MarkStore.remove(named: name) }
         func check(_ s: FrameStyle, _ canvas: CanvasSpec, _ what: String) throws {
             let img = try XCTUnwrap(FrameRenderer.render(photo: solid(UIColor(white: 0.7, alpha: 1), 1200, 1200), style: s, info: PhotoInfo(),
-                                                         canvas: canvas, signature: SignatureSettings()).cgImage)
+                                                         canvas: canvas, signature: SignatureSettings(text: "studio")).cgImage)
             let plate = try XCTUnwrap(bounds(img) { $0 < 0.1 }, "\(what): a black plate")
             let px = pixels(img)
             var x0 = Int.max, y0 = Int.max, x1 = -1, y1 = -1
@@ -304,7 +304,7 @@ final class MarkEffectsTests: XCTestCase {
         var s = FrameStyle(template: .none)
         s.mark = m
         let r = FrameRenderer.renderWithReport(photo: solid(UIColor(white: 0.08, alpha: 1), 1200, 1600), style: s, info: PhotoInfo(),
-                                               canvas: canvas, signature: SignatureSettings())
+                                               canvas: canvas, signature: SignatureSettings(text: "studio"))
         let img = try XCTUnwrap(r.image.cgImage)
         let rect = try XCTUnwrap(r.signatureRect)
         // A corner of the square, outside the round plate.
@@ -331,7 +331,7 @@ final class MarkEffectsTests: XCTestCase {
                 m.markEffects = fx
                 var s = FrameStyle(template: .none)
                 s.mark = m
-                let r = FrameRenderer.renderWithReport(photo: photo, style: s, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings())
+                let r = FrameRenderer.renderWithReport(photo: photo, style: s, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings(text: "studio"))
                 return (try XCTUnwrap(r.image.cgImage), try XCTUnwrap(r.signatureRect))
             }
             let (plain, rect) = try render(nil)
@@ -502,7 +502,7 @@ final class MarkEffectsTests: XCTestCase {
             for (row, v) in variants.enumerated() {
                 for (col, photo) in photos.enumerated() {
                     let r = FrameRenderer.renderWithReport(photo: photo, style: style(look: v.1, effects: v.2), info: PhotoInfo(), canvas: canvas,
-                                                           signature: SignatureSettings())
+                                                           signature: SignatureSettings(text: "studio"))
                     guard let m = r.signatureRect, let cg = r.image.cgImage else { continue }
                     let w = m.width * 1.5, h = w * tile.height / tile.width
                     let box = CGRect(x: m.midX - w / 2, y: m.midY - h / 2, width: w, height: h).intersection(CGRect(origin: .zero, size: r.image.size))
@@ -524,7 +524,7 @@ final class MarkEffectsTests: XCTestCase {
         guard let kitDir = env["PUBFLOW_MARK_KIT"], let shots = env["PUBFLOW_SHOTS"] else { throw XCTSkip("PUBFLOW_MARK_KIT not set") }
         let kit = try MarkKits.install(from: URL(fileURLWithPath: kitDir))
         defer { MarkKits.remove(kit.id) }
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.kit = kit.id
         var photos = [sky(1200, 1600)]
         if let dir = env["PUBFLOW_MARK_PHOTOS"] {
@@ -611,7 +611,7 @@ final class MarkEffectsTests: XCTestCase {
 
     private func render(_ photo: CGImage, look: MarkLook, effects: MarkEffects? = nil, canvas: CanvasSpec? = nil) throws -> CGImage {
         try XCTUnwrap(FrameRenderer.render(photo: photo, style: style(look: look, effects: effects), info: PhotoInfo(), canvas: canvas ?? self.canvas,
-                                           signature: SignatureSettings()).cgImage)
+                                           signature: SignatureSettings(text: "studio")).cgImage)
     }
 
     private func shadow(_ color: String, opacity: Double, spread: Double, blur: Double, distance: Double, angle: Double = -60) -> MarkEffects.Shadow {

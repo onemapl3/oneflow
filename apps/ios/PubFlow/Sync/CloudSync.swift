@@ -202,7 +202,10 @@ final class CloudSync: ObservableObject {
             return
         }
         #endif
-        guard let p = PublisherBook.shared.current, !p.cloudOnly, Self.publishesHere(p), let relay = Relay.paired(p) else {
+        // Not the official relay's: this Mac's own 发布机 there takes its posts from the relay itself (`MacWorker`), never
+        // through iCloud (a test's official relay on 127.0.0.1 would otherwise count as on this Mac).
+        guard let p = PublisherBook.shared.current, !p.cloudOnly, !OfficialRelay.isOfficial(p.relay), Self.publishesHere(p),
+              let relay = Relay.paired(p) else {
             if sinkKind == "mac", listening { stopServing() }
             bridgeFor = nil
             return

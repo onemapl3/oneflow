@@ -23,7 +23,7 @@ def digest(data):
 approved = {}
 for record in (root / "tools/icons.sha256").read_text().splitlines():
     checksum, path = record.split("  ", 1)
-    approved[path] = checksum
+    approved.setdefault(path, set()).add(checksum)  # a path's earlier reviewed versions stay in history
 
 allowed_blobs = {
     "f4aef30b1f0fca8666c0699c53c77074645925edfd70b5250bbb3ce851892c59",
@@ -62,7 +62,7 @@ def inspect(path, data):
     if blocked_path.search(path):
         issues.add((path, "sensitive filename"))
     if path.lower().endswith((".png", ".svg")):
-        if approved.get(path) != checksum:
+        if checksum not in approved.get(path, ()):
             issues.add((path, "unreviewed image"))
         media.add(path)
         return

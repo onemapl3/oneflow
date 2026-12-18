@@ -622,6 +622,28 @@ struct SettingsView: View {
 
     private var savedMarks: [SavedMark] { store.settings.savedMarks ?? [] }
 
+    private static var onMac: Bool {
+        #if targetEnvironment(macCatalyst)
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// Under 发布机 while there is none, as the way chosen has it (it once said to choose iCloud 同步 on a Mac signed in to
+    /// the official relay): 朋友圈 still goes by hand; a Mac 发布机 on the same Apple account comes by itself with iCloud 同步,
+    /// which the other ways need chosen; the official relay's come as said in the list.
+    private var publisherListNote: String {
+        switch cloud.effective {
+        case .official?:
+            return "没有发布机时，朋友圈仍可存入相簿后手动发布。"
+        case .icloud?:
+            return "未配对时，朋友圈仍可存入相簿后手动发布。登着同一 Apple 账户的 Mac 发布机不用配对，会自动出现在这里。"
+        default:
+            return "未配对时，朋友圈仍可存入相簿后手动发布。登着同一 Apple 账户的 Mac 发布机不用配对：在下方「传送方式」选 iCloud 同步，它就会出现。"
+        }
+    }
+
     var body: some View {
         Form {
             Section {
@@ -630,9 +652,11 @@ struct SettingsView: View {
                         .accessibilityIdentifier("publisher-row")
                 }
                 if machine.spots.isEmpty {
-                    // The official relay chosen: its 发布机 come by signing in on the Mac, not by pairing.
+                    // The official relay chosen: its 发布机 come by signing in on the Mac, not by pairing. On a Mac,
+                    // its own comes too, as 「这台 Mac」, once 当发布机 below is on.
                     Text(cloud.effective == .official
-                         ? "在 Mac 的 OneFlow 里打开「当发布机」、用同一个 Apple 账户登录，就会出现在这里。"
+                         ? (Self.onMac ? "打开下方「这台 Mac 当发布机」，或在其他 Mac 上用同一个 Apple 账户登录并打开，就会出现在这里。"
+                                       : "在 Mac 的 OneFlow 里打开「当发布机」、用同一个 Apple 账户登录，就会出现在这里。")
                          : "配对后，发布稿由发布机用它登录的账号发出。")
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("publisher-none")
@@ -647,7 +671,7 @@ struct SettingsView: View {
                 Text("发布机")
             } footer: {
                 if machine.spots.isEmpty {
-                    Text("未配对时，朋友圈仍可存入相簿后手动发布。登着同一 Apple 账户的 Mac 发布机不用配对：在下方「传送方式」选 iCloud 同步，它就会出现。")
+                    Text(publisherListNote)
                         .accessibilityIdentifier("publisher-list-note")
                 }
             }
@@ -799,10 +823,12 @@ private struct SavedMarkRow: View {
         }
     }
 
-    /// The signature it draws, in white (shown on dark).
+    /// The signature it draws, in white (shown on dark); a word in its typeface while no name is typed, as the style
+    /// page's tiles have it.
     private var signatureImage: UIImage {
         var sig = store.settings.signature.resolved(for: source)
         sig.white = true
+        if Signature.blank(sig) { sig.text = "Signature" }
         return Signature.image(sig)
     }
 

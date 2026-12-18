@@ -674,8 +674,10 @@ struct MarkPanel: View {
 
     private var choices: [Choice] {
         let base = session.source.signature
-        var out = [Choice(id: "app", sign: base)]
-        var seen: Set<String> = [base.cacheKey]
+        // No name typed and nothing else set (a new install): no empty tile for it.
+        let named = !Signature.blank(base)
+        var out = named ? [Choice(id: "app", sign: base)] : []
+        var seen: Set<String> = named ? [base.cacheKey] : []
         func add(_ id: String, _ s: SignatureSettings) {
             if seen.insert(s.cacheKey).inserted { out.append(Choice(id: id, sign: s)) }
         }
@@ -702,7 +704,7 @@ struct MarkPanel: View {
             ToolHeader("水印", done: done)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    tile(on: !e.mark, id: "mark-none") {
+                    tile(on: !e.mark || Signature.blank(e.markSign ?? session.source.signature), id: "mark-none") {
                         Text("无").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                     } action: { session.change { $0.mark = false } }
                     ForEach(choices) { c in

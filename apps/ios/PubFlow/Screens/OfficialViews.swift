@@ -1,32 +1,71 @@
+import AuthenticationServices
 import SwiftUI
 
 // OneFlow 官方服务器 in 设置: signing in with Apple, the month's use, and deleting one's data there; on the
 // Mac, the small panel the first time 「这台 Mac 当发布机」 is turned on with no 发布机 of its own yet.
 
-/// 通过 Apple 登录: Apple's black button, on its own under the options (not in a card). Apple's sheet on iPhone and iPad, a
-/// browser window on the Mac.
+/// 通过 Apple 登录: Apple's own button (`ASAuthorizationAppleIDButton`, so its logo, words and proportions are Apple's and it
+/// passes review as it is), black in the light and white in the dark, a capsule as iOS 26's large buttons are. On its
+/// own under the options (not in a card). Apple's sheet on iPhone and iPad, a browser window on the Mac. While signing in,
+/// a capsule of the same colour with a spinner and 正在登录… in its place, not to be pressed again.
 struct AppleSignInButton: View {
     @ObservedObject private var account = OfficialAccount.shared
+    @Environment(\.colorScheme) private var scheme
+    var height: CGFloat = 50
     var done: () -> Void = {}
 
     var body: some View {
-        Button {
-            Task { if await account.signIn() { done() } }
-        } label: {
-            HStack(spacing: 6) {
-                if account.phase == .signingIn { ProgressView().tint(Color(uiColor: .systemBackground)) }
-                else { Image(systemName: "apple.logo") }
-                Text(account.phase == .signingIn ? "正在登录…" : "通过 Apple 登录")
+        let busy = account.phase == .signingIn
+        ZStack {
+            AppleIDButton(style: scheme == .dark ? .white : .black, radius: height / 2) {
+                Task { if await account.signIn() { done() } }
             }
-            .font(.body.weight(.semibold))
-            .foregroundStyle(Color(uiColor: .systemBackground))
-            .frame(maxWidth: .infinity, minHeight: 46)
-            .background(Color.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(Rectangle())
+            // The button's colour is fixed when it is made: a new one when the appearance changes.
+            .id(scheme)
+            .opacity(busy ? 0 : 1)
+            .accessibilityIdentifier("official-sign-in")
+            if busy {
+                HStack(spacing: 8) {
+                    ProgressView().tint(scheme == .dark ? .black : .white)
+                    Text("正在登录…")
+                }
+                .font(.body.weight(.medium))
+                .foregroundStyle(scheme == .dark ? Color.black : .white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(scheme == .dark ? Color.white : .black, in: Capsule())
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(account.phase == .signingIn)
-        .accessibilityIdentifier("official-sign-in")
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .allowsHitTesting(!busy)
+    }
+}
+
+/// `ASAuthorizationAppleIDButton` in SwiftUI. It only draws and reports the press; what the press does is ours.
+private struct AppleIDButton: UIViewRepresentable {
+    let style: ASAuthorizationAppleIDButton.Style
+    let radius: CGFloat
+    let action: () -> Void
+
+    func makeUIView(context: Context) -> ASAuthorizationAppleIDButton {
+        let b = ASAuthorizationAppleIDButton(authorizationButtonType: .signIn, authorizationButtonStyle: style)
+        b.cornerRadius = radius
+        b.addTarget(context.coordinator, action: #selector(Coordinator.pressed), for: .touchUpInside)
+        b.accessibilityIdentifier = "official-sign-in"
+        return b
+    }
+
+    func updateUIView(_ b: ASAuthorizationAppleIDButton, context: Context) {
+        b.cornerRadius = radius
+        context.coordinator.action = action
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(action: @escaping () -> Void) { self.action = action }
+        @objc func pressed() { action() }
     }
 }
 
@@ -35,94 +74,148 @@ struct AppleSignInButton: View {
 /// one signs in or changes the way later.
 enum Welcome {
     private static let seenKey = "Welcome.seen"
+    private static let mendedKey = "Welcome.mended"
 
-    /// A device with no way yet (nothing chosen, no server of its own or token built in, not signed in) that has not seen
-    /// it. Demo runs only with `-pfWelcome`.
-    @MainActor static var due: Bool {
+    /// A device new to OneFlow that has not seen it: no way (nothing chosen, no server of its own or token built in), in no
+    /// cross-device space, not a 发布机, no 发布机 in its list, no project. One already in use when it is updated never gets
+    /// it, and the way it had stays (a device whose 发布机 were all found through iCloud may never have
+    /// chosen a way). Demo runs only with `-pfWelcome`; their projects and space are the demo's own.
+    @MainActor static func due(_ store: Store) -> Bool {
         #if DEBUG
-        if DemoSeed.enabled { return DemoSeed.args.contains("-pfWelcome") }
+        if DemoSeed.enabled {
+            return DemoSeed.args.contains("-pfWelcome") && CloudSync.shared.effective == nil && !publishes
+        }
         #endif
         guard OfficialRelay.offered, !UserDefaults.standard.bool(forKey: seenKey),
-              CloudSync.shared.effective == nil, SpaceSync.shared.officialIdentity == nil else { return false }
+              CloudSync.shared.effective == nil, SpaceSync.shared.identity == nil else { return false }
         #if targetEnvironment(macCatalyst)
         if MacWorker.shared.hasToken { return false }
         #endif
+        if inUse(store) {
+            seen()
+            return false
+        }
         return true
     }
 
-    static func seen() { UserDefaults.standard.set(true, forKey: seenKey) }
-}
-
-/// The first page, a sign-in screen as iOS apps have it, not a form, and nothing on it but four things: the icon and the title in the
-/// upper middle; 通过 Apple 登录 and 暂不登录 (theme-coloured text, no card) at the bottom, in reach of a thumb. No small print;
-/// only a red line when signing in failed. Full screen on iPhone and iPad; on the Mac a sheet in the middle of the window, as
-/// tall as what is in it.
-struct WelcomeView: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
+    /// Already in use here: a way chosen (or a server of its own, a token built in), in a cross-device space, a 发布机 or
+    /// one in its list, a project, or what is saved cannot be read. Also what keeps an update from changing what a device
+    /// had by default (`Store.settleSignature`).
+    @MainActor static func inUse(_ store: Store) -> Bool {
+        if CloudSync.shared.effective != nil || SpaceSync.shared.identity != nil { return true }
         #if targetEnvironment(macCatalyst)
-        ScrollView {
-            VStack(spacing: 36) {
-                head
-                actions
-            }
-            .padding(.horizontal, 40)
-            .padding(.top, 44)
-            .padding(.bottom, 28)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .macSheetFit()
-        // Closed half way on the Mac: the browser's part stops too.
-        .onDisappear { AppleSignIn.cancel() }
+        if MacWorker.shared.hasToken { return true }
+        #endif
+        return publishes || !PublisherBook.shared.saved.publishers.isEmpty || !store.projects.isEmpty || store.blocked != nil
+    }
+
+    /// 当发布机 is on here (it was left on: a relaunch goes back to being the 发布机).
+    @MainActor private static var publishes: Bool {
+        #if targetEnvironment(macCatalyst)
+        UserDefaults.standard.bool(forKey: MacWorker.onKey)
         #else
-        VStack(spacing: 0) {
-            Spacer(minLength: 32)
-            head
-            Spacer(minLength: 32)
-            Spacer(minLength: 0)
-            actions
-        }
-        .padding(.horizontal, 28)
-        .padding(.bottom, 8)
-        .frame(maxWidth: 440)
-        .frame(maxWidth: .infinity)
-        .background(Color(uiColor: .systemBackground))
-        .onDisappear { AppleSignIn.cancel() }
+        UserDefaults.standard.bool(forKey: PublisherMode.enabledKey)
         #endif
     }
 
-    private var head: some View {
-        VStack(spacing: 14) {
-            Image("AppMark")
-                .resizable()
-                .frame(width: 88, height: 88)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
-                .padding(.bottom, 6)
-                .accessibilityHidden(true)
+    static func seen() { UserDefaults.standard.set(true, forKey: seenKey) }
+
+    /// 92 and 93 showed the page to an iPad or iPhone that was already a 发布机, and 暂不登录 there chose iCloud 同步 for it.
+    /// Once: a 发布机 whose way only 暂不登录 gave goes back to nothing chosen, as it was. Its taking jobs never depended on it.
+    @MainActor static func mendSkipOnPublisher() {
+        #if !targetEnvironment(macCatalyst)
+        #if DEBUG
+        let remembers = !DemoSeed.enabled
+        #else
+        let remembers = true
+        #endif
+        if remembers {
+            guard !UserDefaults.standard.bool(forKey: mendedKey) else { return }
+            UserDefaults.standard.set(true, forKey: mendedKey)
+        }
+        let cloud = CloudSync.shared
+        if publishes, cloud.byDefault, cloud.route == .icloud { cloud.choose(nil) }
+        #endif
+    }
+}
+
+/// The first page, a sign-in screen as iOS apps have it, not a form, and nothing on it but four things: the icon, the title,
+/// 通过 Apple 登录 and 暂不登录 (theme-coloured text, no card). No small print; only a red line when signing in failed.
+/// The whole screen on iPhone, iPad and Mac alike. On a phone the icon and the title sit a little above the middle and the
+/// two buttons at the bottom, in reach of a thumb; on an iPad and in a Mac window the four are one group in the middle, the
+/// buttons a column's width under the title (at the bottom of a large screen they would be far from what they belong to).
+/// Behind them a light that deepens a little downwards, and the leaf's colour glowing faintly behind the icon.
+struct WelcomeView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var phone: Bool { sizeClass == .compact }
+
+    var body: some View {
+        Group {
+            if phone {
+                VStack(spacing: 0) {
+                    head
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.bottom, 56)
+                    actions
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
+                .frame(maxWidth: 480)
+            } else {
+                // A large Mac window: the group a little larger (up to 1.3 times), not a small island in the middle. An
+                // iPad and the Mac's smallest window keep the sizes as they are.
+                GeometryReader { geo in
+                    let k = min(max(min(geo.size.width / 1300, geo.size.height / 880), 1), 1.3)
+                    VStack(spacing: 0) {
+                        head(k)
+                        actions(k)
+                            .frame(width: 320 * k)
+                            .padding(.top, 48 * k)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 48 * k)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { WelcomeBackdrop() }
+        // Closed half way: the sheet's or the browser's part stops too.
+        .onDisappear { AppleSignIn.cancel() }
+    }
+
+    private var head: some View { head(1) }
+    private var actions: some View { actions(1) }
+
+    /// `k`: how much larger than an iPad's (a large Mac window); 1 on a phone and an iPad.
+    private func head(_ k: CGFloat) -> some View {
+        VStack(spacing: (phone ? 26 : 28) * k) {
+            WelcomeMark(size: (phone ? 104 : 116) * k)
             Text("登录 OneFlow")
-                .font(.largeTitle.bold())
+                .font(k > 1 ? .system(size: 34 * k, weight: .semibold) : .largeTitle.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 
-    private var actions: some View {
-        VStack(spacing: 10) {
-            AppleSignInButton {
+    private func actions(_ k: CGFloat) -> some View {
+        VStack(spacing: 10 * k) {
+            AppleSignInButton(height: (phone ? 54 : 50) * k) {
                 Welcome.seen()
                 dismiss()
             }
             OfficialFailure()
+                .padding(.horizontal, 8)
             Button(action: skip) {
                 Text("暂不登录")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .font(k > 1 ? .system(size: 17 * k, weight: .medium) : .body.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 44 * k)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(PF.track)
-            .padding(.top, 6)
             .accessibilityIdentifier("welcome-skip")
         }
         .multilineTextAlignment(.center)
@@ -136,14 +229,58 @@ struct WelcomeView: View {
     }
 }
 
+/// The app icon on the first page: its own squircle, lifted off the page by a soft shadow in the light; in the dark (the
+/// dark icon is nearly the page's colour) by a hairline and the leaf's colour glowing faintly behind it. No glow in the
+/// light: on white it read as a pink smudge.
+private struct WelcomeMark: View {
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+        let dark = scheme == .dark
+        Image("AppMark")
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(dark ? Color.white.opacity(0.14) : Color.black.opacity(0.05), lineWidth: 0.5))
+            .shadow(color: .black.opacity(dark ? 0.4 : 0.06), radius: 2, y: 1)
+            .shadow(color: .black.opacity(dark ? 0.5 : 0.11), radius: size * 0.22, y: size * 0.11)
+            .background {
+                if dark {
+                    Circle()
+                        .fill(PF.track.opacity(0.2))
+                        .frame(width: size * 1.9, height: size * 1.9)
+                        .blur(radius: size * 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// The first page's ground: near the system's background at the top, a shade deeper at the bottom (the light of
+/// the website's first screen), the whole screen under the bars.
+private struct WelcomeBackdrop: View {
+    var body: some View {
+        LinearGradient(
+            colors: [
+                Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.090, green: 0.098, blue: 0.114, alpha: 1)
+                                                               : UIColor(red: 0.992, green: 0.992, blue: 0.996, alpha: 1) }),
+                Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.031, green: 0.035, blue: 0.043, alpha: 1)
+                                                               : UIColor(red: 0.929, green: 0.937, blue: 0.945, alpha: 1) }),
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+        .ignoresSafeArea()
+    }
+}
+
 extension View {
-    /// The first page over everything: the whole screen on iPhone and iPad, a sheet on the Mac. Only its two buttons close it.
-    @ViewBuilder func welcomePage(isPresented: Binding<Bool>) -> some View {
-        #if targetEnvironment(macCatalyst)
-        sheet(isPresented: isPresented) { WelcomeView().interactiveDismissDisabled() }
-        #else
+    /// The first page over everything, the whole screen (the whole window on the Mac). Only its two buttons close it.
+    func welcomePage(isPresented: Binding<Bool>) -> some View {
         fullScreenCover(isPresented: isPresented) { WelcomeView() }
-        #endif
     }
 }
 
@@ -167,11 +304,16 @@ struct OfficialSections: View {
     @ObservedObject private var checker = RouteChecker.shared
     @State private var deleting = false
     @State private var leaving = false
+    @Environment(\.horizontalSizeClass) private var size
 
     var body: some View {
         if space.officialIdentity == nil {
             Section {
+                // The phone: as wide as the group above. iPad, Mac: the width it has on the first page, under the group's
+                // left edge (a bar across a Mac's 680-point column is a heavy black, or in dark a glaring white).
                 AppleSignInButton { Task { await checker.check(.official) } }
+                    .frame(maxWidth: size == .regular ? 320 : .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
             } header: {
@@ -312,36 +454,54 @@ struct MacFirstDeviceSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    if step == .start || isFailed {
-                        AppleSignInButton { Task { await open() } }
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    } else {
-                        // Where the button was, the state as it goes, said as 设置 → 传送方式 says it on the phone.
-                        LabeledContent("OneFlow 官方服务器") {
-                            if step == .connected {
-                                Text("已连接").foregroundStyle(PF.ok)
-                            } else {
-                                HStack(spacing: 6) {
+            // The first page, small: the icon, 登录 OneFlow, the button (a Form with the button alone in it left a band
+            // of nothing under the title and the button against both edges). In a ScrollView so `macSheetFit` can size it.
+            ScrollView {
+                VStack(spacing: 0) {
+                    WelcomeMark(size: 64)
+                    Text("登录 OneFlow")
+                        .font(.title2.weight(.semibold))
+                        .padding(.top, 16)
+                        .accessibilityAddTraits(.isHeader)
+                    Group {
+                        if step == .start || isFailed {
+                            AppleSignInButton(height: 44) { Task { await open() } }
+                        } else {
+                            // Where the button was, the state as it goes.
+                            HStack(spacing: 6) {
+                                if step == .connected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                    Text("已连接 OneFlow 官方服务器")
+                                } else {
                                     ProgressView().controlSize(.small)
                                     Text("正在连接…")
                                 }
-                                .foregroundStyle(.secondary)
                             }
+                            .foregroundStyle(step == .connected ? PF.ok : Color.secondary)
+                            .frame(height: 44)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("mac-first-state")
                         }
-                        .accessibilityIdentifier("mac-first-state")
                     }
-                } footer: {
+                    .frame(width: 280)
+                    .padding(.top, 24)
                     // Only what went wrong, in red.
-                    if case .failed(let why) = step {
-                        Text(why).foregroundStyle(.red).accessibilityIdentifier("mac-first-failed")
-                    } else if step == .start {
-                        OfficialFailure()
+                    Group {
+                        if case .failed(let why) = step {
+                            Text(why).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("mac-first-failed")
+                        } else if step == .start {
+                            OfficialFailure()
+                        }
                     }
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 10)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 32)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .macSheetFit()
             .navigationTitle("这台 Mac 当发布机")
             .navigationBarTitleDisplayMode(.inline)

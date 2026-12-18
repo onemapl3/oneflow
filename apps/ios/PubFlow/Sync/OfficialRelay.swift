@@ -174,8 +174,8 @@ enum AppleSignIn {
 
     #if PUBFLOW_TESTING
     /// `-pfFakeApple` on the Mac: what the browser does, done here: the relay's start, Apple's page posting its form back, the
-    /// relay's answer (oneflow://…). A default browser may ask before it opens a sign-in window, in a panel no element
-    /// tool reaches (Chrome), so a test copy signs in with no browser at all.
+    /// relay's answer (oneflow://…). A test copy signs in with no browser at all: Apple's real page wants a real account. (The
+    /// system's 「想要使用 … 登录」 before the browser is UserNotificationCenter's dialog, its 继续 and 取消 clickable by element.)
     private static func playBrowser(_ start: URL) async throws -> URL {
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
         func location(_ request: URLRequest) async throws -> URL {
@@ -292,7 +292,7 @@ final class OfficialAccount: ObservableObject {
         } catch is AppleSignIn.Cancelled {
             phase = .idle
         } catch {
-            phase = .failed(Self.say(error))
+            phase = .failed(Self.say(error, doing: "登录"))
         }
         return false
     }
@@ -314,7 +314,7 @@ final class OfficialAccount: ObservableObject {
             forgetHere()
             phase = .idle
         } catch {
-            phase = .failed(Self.say(error))
+            phase = .failed(Self.say(error, doing: "删除"))
         }
     }
 
@@ -327,7 +327,7 @@ final class OfficialAccount: ObservableObject {
             try await client.removeMember(me)
         } catch SpaceClient.SpaceError.http(let code, _) where code == 401 || code == 404 {
         } catch {
-            phase = .failed(Self.say(error))
+            phase = .failed(Self.say(error, doing: "退出登录"))
             return
         }
         forgetHere()
@@ -351,18 +351,22 @@ final class OfficialAccount: ObservableObject {
 
     func clearFailure() { if case .failed = phase { phase = .idle } }
 
-    /// The relay's own words when it gave them; else which step.
-    static func say(_ error: Error) -> String {
+    /// The relay's own words when it gave them; else one sentence: what happened and what to do. Never the system's own words
+    /// after ours (「连不上 OneFlow 官方服务器：无法连接服务器。」 said one thing twice).
+    static func say(_ error: Error, doing: String = "操作") -> String {
+        let offline = "连不上 OneFlow 官方服务器，请检查网络后再试。"
         if let e = error as? SpaceClient.SpaceError {
             switch e {
             case let .http(_, msg) where msg.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }): return msg
-            case .network, .timeout: return "连不上 OneFlow 官方服务器，请检查网络后再试。"
+            case .network, .timeout: return offline
+            case let .http(code, _) where code >= 500: return "OneFlow 官方服务器暂时无法使用，请稍后再试。"
             default: break
             }
         }
+        if error is URLError { return offline }
         if let e = error as? ASAuthorizationError, e.code == .unknown || e.code == .notHandled {
             return "请先在系统设置里登录 Apple 账户，再回来重试。"
         }
-        return "连不上 OneFlow 官方服务器：" + error.localizedDescription
+        return doing + "没有完成，请稍后再试。"
     }
 }

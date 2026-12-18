@@ -460,6 +460,22 @@ struct StyleEditor: View {
         return s
     }
 
+    /// No name typed yet (a new install has none): a signature in type draws nothing on the photo until one is.
+    private var nameMissing: Bool { signatureText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// What the watermark tiles draw: the name being typed; with none, a word in each typeface, so the three 签名 tiles
+    /// show how they look instead of the bare photo three times. Only on the tiles: the photo itself shows no signature.
+    private var tileSignature: SignatureSettings {
+        var s = previewSignature
+        if nameMissing { s.text = "Signature" }
+        return s
+    }
+
+    /// A signature in type picked with no name to draw: 内容, where the name is typed, comes up.
+    private func askNameIfMissing() {
+        if markKind == .text, nameMissing, markTabs.contains(.content) { markTab = .content }
+    }
+
     /// How photo `id` goes out with the look being edited: in the shared editor, with what that photo sets its own way
     /// (调整此张) but for what was set here, which every photo takes (not its own size and position); the 调整此张
     /// editor's own draft is that already.
@@ -894,6 +910,8 @@ struct StyleEditor: View {
             .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
+        // Come to with a signature in type and no name (a template that has one): the name first, as when it is picked.
+        .onAppear { askNameIfMissing() }
         .accessibilityIdentifier("mark-panel")
         // `.current` hands over the original file, so a transparent PNG stays transparent.
         .photosPicker(isPresented: $importing, selection: $importItem, matching: .images, preferredItemEncoding: .current)
@@ -1015,6 +1033,7 @@ struct StyleEditor: View {
                                 var picked = m.mark
                                 picked.sign = true
                                 draft.mark = picked
+                                askNameIfMissing()
                             }
                             .id(m.id.uuidString)
                             .contextMenu {
@@ -1035,6 +1054,7 @@ struct StyleEditor: View {
                         ForEach(showing) { t in
                             markTile(t.name, mark: remembered(t), selected: templateOn == t.id, star: false, id: tileID(t)) {
                                 draft.mark = remembered(t)
+                                askNameIfMissing()
                             }
                             .id(t.id)
                             .contextMenu {
@@ -1072,7 +1092,7 @@ struct StyleEditor: View {
                 Group {
                     if let it = current {
                         MarkThumb(item: it, style: thumbStyle(mark), canvas: canvasSpec(for: draft, photo: it.id), frame: frameNumber(it),
-                                  signature: previewSignature)
+                                  signature: tileSignature)
                     } else {
                         PF.fill
                     }
@@ -1239,6 +1259,12 @@ struct StyleEditor: View {
         switch kind {
         case .text:
             fieldLine("文字", placeholder: "你的名字", text: $signatureText, id: "mark-text")
+            if nameMissing {
+                Text("填写名字后，签名显示在照片上。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("mark-text-note")
+            }
         case .brand:
             brandMarkControls
         case .kit:

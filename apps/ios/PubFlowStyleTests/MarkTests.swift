@@ -90,7 +90,7 @@ final class MarkTests: XCTestCase {
     }
 
     func testSignatureImagePicksPictureOrText() throws {
-        var s = SignatureSettings()
+        var s = SignatureSettings(text: "studio")
         let text = Signature.image(s)
         XCTAssertEqual(text.size, CGSize(width: 900, height: 260))
         let name = try XCTUnwrap(MarkStore.save(redMark()))
@@ -111,7 +111,7 @@ final class MarkTests: XCTestCase {
     func testPictureMarkOnThePhotoKeepsItsColors() throws {
         let name = try XCTUnwrap(MarkStore.save(redMark()))
         saved.append(name)
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.image = name
         let photo = solid(1200, 900, gray: 0.5)
 
@@ -137,7 +137,7 @@ final class MarkTests: XCTestCase {
     func testPictureMarkInTheBorderIsNotInked() throws {
         let name = try XCTUnwrap(MarkStore.save(redMark()))
         saved.append(name)
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.image = name
         let photo = solid(1200, 900, gray: 0.5)
         var st = FrameStyle.preset(.white)
@@ -169,7 +169,7 @@ final class MarkTests: XCTestCase {
         }
         let name = try XCTUnwrap(MarkStore.save(square))
         saved.append(name)
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.image = name
         var st = FrameStyle.preset(.signature)
         st.signOpacity = 1

@@ -284,7 +284,7 @@ final class FrameStyleTests: XCTestCase {
         s.markCaptionHeight = 0.3
         let back = try JSONDecoder().decode(FrameStyle.self, from: JSONEncoder().encode(s))
         XCTAssertEqual(back, s)
-        XCTAssertEqual(s.switched(to: .white).markCaptionHeight, 0.3, "the owner's mark settings stay across templates")
+        XCTAssertEqual(s.switched(to: .white).markCaptionHeight, 0.3, "the person's mark settings stay across templates")
     }
 
     func testWatermarkApartFromTheFrame() throws {
@@ -295,8 +295,8 @@ final class FrameStyleTests: XCTestCase {
         XCTAssertEqual(apart.mark, sig.mark)
         XCTAssertFalse(FrameTemplate.strip.contains(.signature), "签名水印 is not a frame")
         let s = samples()[0]
-        let a = FrameRenderer.render(photo: s.image, style: sig, info: s.info, canvas: .fixed(.r3x4, width: 300), signature: SignatureSettings())
-        let b = FrameRenderer.render(photo: s.image, style: apart, info: s.info, canvas: .fixed(.r3x4, width: 300), signature: SignatureSettings())
+        let a = FrameRenderer.render(photo: s.image, style: sig, info: s.info, canvas: .fixed(.r3x4, width: 300), signature: SignatureSettings(text: "studio"))
+        let b = FrameRenderer.render(photo: s.image, style: apart, info: s.info, canvas: .fixed(.r3x4, width: 300), signature: SignatureSettings(text: "studio"))
         XCTAssertEqual(a.pngData(), b.pngData(), "签名水印 and 无边框 with the watermark should draw the same")
 
         var white = FrameStyle.preset(.white)
@@ -724,7 +724,7 @@ final class FrameStyleTests: XCTestCase {
         var st = FrameStyle.preset(.filmInfo)
         st.border = 0.08
         let drawn = FrameRenderer.render(photo: gradient(300, 400, .orange, .blue), style: st, info: PhotoInfo().merged(with: item),
-                                         canvas: CanvasSpec(.original, style: st), signature: SignatureSettings())
+                                         canvas: CanvasSpec(.original, style: st), signature: SignatureSettings(text: "studio"))
         let shape = RenderedPreview.shape(of: item, style: st, aspect: .original)
         XCTAssertEqual(shape, drawn.size.width / drawn.size.height, accuracy: 0.004)
         XCTAssertGreaterThan(shape, 0.76, "the card is wider than the 3:4 photo")
@@ -913,7 +913,7 @@ final class FrameStyleTests: XCTestCase {
         // a look of a photo it does not show is not.
         func key(_ own: [String: FrameStyle] = [:]) -> String {
             let styles = Dictionary(uniqueKeysWithValues: c.ids.map { ($0, own[$0] ?? c.frameStyle(for: $0)) })
-            let source = VideoSource(ids: ["b", "a"], items: ["a": a, "b": b], styles: styles, signature: SignatureSettings())
+            let source = VideoSource(ids: ["b", "a"], items: ["a": a, "b": b], styles: styles, signature: SignatureSettings(text: "studio"))
             return VideoMaker.key(edit: VideoEdit(), source: source, song: nil)
         }
         let initial = key()
@@ -996,7 +996,7 @@ final class FrameStyleTests: XCTestCase {
         // A landscape photo on a white 3:4 card: the picture is 3:4 and the whole photo is in it.
         let photo = gradient(600, 400, .orange, .blue)
         for canvas in [st.canvasSpec(long: 1440), CanvasSpec(.original, style: st)] {
-            let out = FrameRenderer.renderWithReport(photo: photo, style: st, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings())
+            let out = FrameRenderer.renderWithReport(photo: photo, style: st, info: PhotoInfo(), canvas: canvas, signature: SignatureSettings(text: "studio"))
             XCTAssertEqual(out.size.width / out.size.height, 0.75, accuracy: 0.002)
             XCTAssertEqual(out.photoRect.width / out.photoRect.height, 1.5, accuracy: 0.01)
         }
@@ -1183,7 +1183,7 @@ final class FrameStyleTests: XCTestCase {
         XCTAssertEqual(all.map(\.id), ["text.script", "text.sans", "text.serif", "brand.logo", "brand.model", "brand.shotOn"])
         XCTAssertEqual(all.first?.name, "手写签名")
         XCTAssertTrue(all.allSatisfy { $0.start.templateID == $0.id })
-        var sig = SignatureSettings()
+        var sig = SignatureSettings(text: "studio")
         sig.text = "sample"
         sig.kit = "studio"
         sig.image = "old.png"
@@ -1450,7 +1450,7 @@ final class FrameStyleTests: XCTestCase {
     func testRenderEveryTemplate() throws {
         let outDir = env["PUBFLOW_STYLE_OUT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         if let outDir { try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true) }
-        let sig = SignatureSettings()
+        let sig = SignatureSettings(text: "studio")
         let canvases: [CanvasSpec] = [.xhs, .original(long: 1440), .portrait45, .square, .story]
         let shown: Set<String> = [CanvasSpec.xhs.id, CanvasSpec.original(long: 1440).id]
         let all = samples()
@@ -1551,7 +1551,7 @@ final class FrameStyleTests: XCTestCase {
         let s = samples()[0]
         let st = style(.glass, s)
         measure {
-            _ = FrameRenderer.render(photo: s.image, style: st, info: s.info, canvas: .fixed(.r3x4, width: 600), signature: SignatureSettings())
+            _ = FrameRenderer.render(photo: s.image, style: st, info: s.info, canvas: .fixed(.r3x4, width: 600), signature: SignatureSettings(text: "studio"))
         }
     }
 }

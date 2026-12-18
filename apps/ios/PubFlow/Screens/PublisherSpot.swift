@@ -77,7 +77,9 @@ extension Machine {
 
         /// Where its accounts are, for the kind of 发布机 it is.
         var whereLoggedIn: String {
-            isDevice ? "账号登录在「\(name)」上的各平台 App 中，不会传到\(Dev.this)。"
+            // This Mac's own 发布机 (`SpaceSync.takeSpacePublishers`): its accounts are here, nothing to say goes elsewhere.
+            if name == Dev.this { return "账号登录在\(Dev.this)的浏览器和电脑版微信中。" }
+            return isDevice ? "账号登录在「\(name)」上的各平台 App 中，不会传到\(Dev.this)。"
                 : "账号登录在「\(name)」的浏览器和电脑版微信中，不会传到\(Dev.this)。"
         }
 

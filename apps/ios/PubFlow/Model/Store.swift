@@ -198,6 +198,24 @@ final class Store: ObservableObject {
     nonisolated static let marksOwnSourceKey = "marks-own-source-1126"
     nonisolated static let marksKindsKey = "marks-kinds-1206"
     nonisolated static let marksBackKey = "marks-back-1208"
+    nonisolated static let signatureKey = "signature-default-1218"
+
+    /// Once, the first time a build from 95 opens: the signature a device had by
+    /// default. Builds before saved their default name with the settings, and drew it for an empty one too.
+    /// A device already in use (`inUse`: `Welcome.inUse`) goes on drawing it, so nothing it sends changes; one that is not
+    /// (just installed, or installed and never used) has no name, as a new install does. A name of one's own stays.
+    func settleSignature(inUse: Bool) {
+        guard !saveBlocked, !(settings.done ?? []).contains(Store.signatureKey) else { return }
+        var s = settings
+        let typed = s.signature.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if inUse, typed.isEmpty {
+            s.signature.text = SignatureSettings.earlierName
+        } else if !inUse, typed == SignatureSettings.earlierName {
+            s.signature.text = ""
+        }
+        s.done = (s.done ?? []) + [Store.signatureKey]
+        settings = s
+    }
 
     nonisolated static func withDrafts(_ project: Project, places: [KeptPlace] = []) -> (Project, Bool) {
         guard let old = project.legacyPosts else { return (project, true) }

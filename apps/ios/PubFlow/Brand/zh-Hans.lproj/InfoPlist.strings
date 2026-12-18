@@ -1,0 +1,5 @@
+/* The name people see: the Mac's menu bar and 关于, the Dock, the home screen, Settings. Xcode writes CFBundleName from
+   PRODUCT_NAME (PubFlow) over the Info.plist's own; the bundle, executable, bundle id and iCloud container stay PubFlow's,
+   so data, sign-in and pairings carry over. */
+"CFBundleName" = "OneFlow";
+"CFBundleDisplayName" = "OneFlow";

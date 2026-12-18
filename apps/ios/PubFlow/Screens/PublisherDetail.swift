@@ -142,7 +142,9 @@ struct PublisherPage: View {
             .disabled(removing)
             .accessibilityIdentifier("publisher-remove")
         } footer: {
-            Text("移除后，\(Dev.this)不能再向「\(s.name)」提交稿件，发布记录保留。")
+            // This Mac's own (official space): not 「这台 Mac不能再向「这台 Mac」提交稿件」.
+            Text(s.name == Dev.this ? "移除后，不能再向\(Dev.this)提交稿件，发布记录保留。"
+                                    : "移除后，\(Dev.this)不能再向「\(s.name)」提交稿件，发布记录保留。")
         }
     }
 

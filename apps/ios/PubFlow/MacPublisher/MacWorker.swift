@@ -71,6 +71,13 @@ final class MacWorker: ObservableObject {
 
     var hasToken: Bool { credential() != nil }
 
+    /// It runs as the 发布机 it opened in its space on the official relay (not as this Mac's token file's): posts written
+    /// on this Mac can go to it there (`SpaceSync.takeSpacePublishers`).
+    var runsSpaceOpened: Bool {
+        guard let id = RelayIdentity.spaceOpened(), let c = credential() else { return false }
+        return c.token == id.token
+    }
+
     /// Which 发布机 this Mac is: this Mac's token file (the Node publisher's), else the 发布机 it opened in its space on the
     /// official relay (`becomeSpacePublisher`).
     private func credential() -> (relay: URL, token: String, test: Bool)? {
@@ -110,6 +117,8 @@ final class MacWorker: ObservableObject {
         }
         stop()
         setOn(true)
+        // In this Mac's own 发布机 list at once, as 「这台 Mac」 (`SpaceSync.takeSpacePublishers`), not at the next round.
+        Task { await SpaceSync.shared.refreshNow() }
     }
 
     /// What this Mac takes posts from, as its page says it: the official relay or the person's own.

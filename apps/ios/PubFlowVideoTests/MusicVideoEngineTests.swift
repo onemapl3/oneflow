@@ -169,7 +169,7 @@ final class MusicVideoEngineTests: XCTestCase {
     func testUploadUsesTheNextQualityAndCachesBothCuts() async throws {
         let maker = VideoMaker { _, _, size in Self.frames(size: size) }
         let owner = UUID()
-        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings())
+        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         var edit = VideoEdit()
         edit.aspect = .r16x9
         edit.slides = [VideoSlide(id: "a", photo: "image"), VideoSlide(id: "b", photo: "image")]
@@ -214,7 +214,7 @@ final class MusicVideoEngineTests: XCTestCase {
         let initial = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = false
         defer { UIApplication.shared.isIdleTimerDisabled = initial }
-        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings())
+        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         var edit = VideoEdit()
         edit.slides = [VideoSlide(photo: "p")]
         let owners = [UUID(), UUID()]
@@ -246,7 +246,7 @@ final class MusicVideoEngineTests: XCTestCase {
             }
             return Self.frames(size: size)
         }
-        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings())
+        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         var sent = VideoEdit()
         sent.slides = [VideoSlide(id: "a", photo: "image"), VideoSlide(id: "b", photo: "image")]
         var changed = sent
@@ -271,7 +271,7 @@ final class MusicVideoEngineTests: XCTestCase {
     @MainActor
     func testAFileInUseOutlivesLaterCuts() async throws {
         let maker = VideoMaker { _, _, size in Self.frames(size: size) }
-        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings())
+        let source = VideoSource(ids: [], items: [:], styles: [:], signature: SignatureSettings(text: "studio"))
         let owner = UUID()
         var urls: [URL] = []
         for i in 0..<6 {

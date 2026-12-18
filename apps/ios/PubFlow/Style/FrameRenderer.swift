@@ -90,6 +90,10 @@ enum FrameRenderer {
                 style.sign = false
                 if style.template == .signature { style.template = .none }
             }
+        } else if style.sign || style.template == .signature, Signature.blank(signature) {
+            // No name typed (a new install has none) and no kit or picture: likewise left out, the frame as without it.
+            style.sign = false
+            if style.template == .signature { style.template = .none }
         }
         let fields = FrameFields.resolve(info, style)
         let sigImage = brandImage ?? Signature.image(signature, tracking: style.wordTracking ?? 0, weight: style.wordWeight ?? 0, fullInk: style.markAutoOpacity == false)
